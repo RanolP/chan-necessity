@@ -72,6 +72,7 @@ interface Column {
     live: HTMLSpanElement;
     stt: HTMLSpanElement;
     close: HTMLButtonElement;
+    chips: HTMLDivElement[];
 }
 interface OpenMenu {
     el: HTMLDivElement;
@@ -164,7 +165,15 @@ const logger = getLogger(["split-view"]);
             #layout-body main > :first-child > [class*="_details_"] h2[class*="_title_"] {
                 flex: none !important; display: inline-block !important; max-width: none !important; white-space: nowrap !important;
                 overflow: visible !important; -webkit-line-clamp: none !important;
+                text-shadow: 0 0 8px rgb(0 0 0 / 0.8), 0 1px 2px rgb(0 0 0 / 0.6) !important;
             }
+            /* The title block's tags: the host draws each chip over its tag (drawChips), since a blend mode cannot
+               reach the ambient light behind this frame. The tag itself keeps its box, link and a 25% black fill,
+               which the host's text then divides into. */
+            #layout-body main > :first-child > [class*="_details_"] [class*="_information_"] [class*="_item_"] {
+                border-color: transparent !important; background: rgb(0 0 0 / 0.25) !important; font-weight: 500 !important;
+            }
+            #layout-body main > :first-child > [class*="_details_"] [class*="_information_"] [class*="_item_"][data-cb-knock] { color: transparent !important; }
             @media (prefers-reduced-motion: reduce) {
                 #layout-body main > :first-child > [class*="_details_"] h2[class*="_title_"] {
                     max-width: 100% !important; overflow: hidden !important; text-overflow: ellipsis;
@@ -303,6 +312,33 @@ const logger = getLogger(["split-view"]);
             for (const button of row.querySelectorAll("button")) button.toggleAttribute("data-cb-pressed", on.has(button));
         };
         setInterval(markPressed, 500);
+        // The host draws each tag as one layer shaped like the tag's text.
+        // The shape is an SVG mask built here, where the tag's
+        // box and text are measured, and handed over as data-cb-chip.
+        // textLength pins the glyphs to the measured width,
+        // since a data-URL SVG cannot load Chzzk's web font and falls back to
+        // a system one; the fallback fonts stop at bold, so a stroke thickens them.
+        const knockTags = () => {
+            for (const item of document.querySelectorAll<HTMLElement>('#layout-body main > :first-child > [class*="_details_"] [class*="_information_"] [class*="_item_"]')) {
+                const box = item.getBoundingClientRect();
+                const text = item.textContent?.trim() ?? "";
+                const key = `${text}|${box.width}|${box.height}`;
+                if (!text || !box.width || item.dataset.cbKnock === key) continue;
+                const range = document.createRange();
+                range.selectNodeContents(item);
+                const glyphs = range.getBoundingClientRect();
+                const style = getComputedStyle(item);
+                const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+                const glyph = (fill: string) => `<text x="${glyphs.left - box.left}" y="${glyphs.top - box.top + glyphs.height / 2 + 1}" dominant-baseline="central"`
+                    + ` textLength="${glyphs.width}" lengthAdjust="spacingAndGlyphs" fill="${fill}" stroke="${fill}" stroke-width="0" stroke-linejoin="round"`
+                    + ` font-family="${esc(style.fontFamily)}" font-size="${style.fontSize}" font-weight="${style.fontWeight}">${esc(text)}</text>`;
+                const open = `<svg xmlns="http://www.w3.org/2000/svg" width="${box.width}" height="${box.height}">`;
+                const url = (svg: string) => `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+                item.dataset.cbChip = url(`${open}${glyph("#fff")}</svg>`);
+                item.dataset.cbKnock = key;
+            }
+        };
+        setInterval(knockTags, 500);
         // Chzzk's player answers a refused autoplay by muting itself, and its
         // volume listener saves that as player-volume-muted, which every
         // column and every later visit starts from. A mute from a frame the
@@ -640,6 +676,15 @@ const logger = getLogger(["split-view"]);
         .cb-split-icon { appearance: none; border: 0; background: none; color: var(--cbs-sub); width: 28px; height: 28px; border-radius: 6px; cursor: pointer; display: grid; place-items: center; font-size: 16px; line-height: 1; }
         .cb-split-icon:hover { background: var(--cbs-raised); color: var(--cbs-text); }
         .cb-split-body { flex: 1; min-height: 0; position: relative; }
+        /* A frame tag's chip (drawChips): its text, as gray divided into the light behind it
+           (color-dodge, CSS's nearest to divide). */
+        /* They sit on body, outside the root: a fixed element always isolates its blending, so inside the root
+           the plate would see only the root's transparent backdrop and never the ambient light. Above the root
+           (50), under the menus. */
+        .cb-split-chip {
+            position: fixed; z-index: 51; pointer-events: none; -webkit-mask-size: 100% 100%; mask-size: 100% 100%;
+            background: #c0c0c0; mix-blend-mode: color-dodge;
+        }
         .cb-split-body > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
         .cb-split-off { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; color: var(--cbs-sub); font-size: 13px; }
         .cb-split-off img { width: 72px; height: 72px; border-radius: 50%; object-fit: cover; filter: grayscale(1); opacity: .7; }
@@ -739,7 +784,50 @@ const logger = getLogger(["split-view"]);
                 s.left = `${c.body.offsetLeft + box.left}px`;
                 s.width = `${box.width}px`;
             }
+            for (const c of columns.values()) drawChips(c);
             floatLoop = requestAnimationFrame(floatHeads);
+        }
+        // The frame's tags carry their masks (knockTags); a blend mode inside
+        // the frame cannot reach the ambient light behind it, so each chip is
+        // drawn here, over the tag, as one layer of its text.
+        function drawChips(c: Column) {
+            let items: HTMLElement[] = [];
+            try {
+                items = [...(c.frame?.contentDocument?.querySelectorAll<HTMLElement>("[data-cb-knock]") ?? [])];
+            } catch (error) {
+                logger.error`chip read failed ${c.id} ${error}`;
+            }
+            while (c.chips.length < items.length) {
+                const chip = el("div", "cb-split-chip");
+                document.body.append(chip);
+                c.chips.push(chip);
+            }
+            const frame = c.frame?.getBoundingClientRect();
+            const col = c.el.getBoundingClientRect();
+            for (const [n, chip] of c.chips.entries()) {
+                const item = items[n];
+                const s = chip.style;
+                const box = item?.getBoundingClientRect();
+                const left = (frame?.left ?? 0) + (box?.left ?? 0);
+                const top = (frame?.top ?? 0) + (box?.top ?? 0);
+                // A column scrolled out of the grid clips its tags; the chips, outside it, hide instead.
+                if (!item || !box || left < col.left || left + box.width > col.right || top < col.top || top + box.height > col.bottom) {
+                    s.display = "none";
+                    continue;
+                }
+                const mask = item.dataset.cbChip ?? "";
+                s.display = "";
+                s.left = `${left}px`;
+                s.top = `${top}px`;
+                s.width = `${box.width}px`;
+                s.height = `${box.height}px`;
+                s.borderRadius = getComputedStyle(item).borderTopLeftRadius;
+                if (chip.dataset.mask !== mask) {
+                    chip.dataset.mask = mask;
+                    s.setProperty("-webkit-mask-image", mask);
+                    s.setProperty("mask-image", mask);
+                }
+            }
         }
         function unmount() {
             for (const id of [...columns.keys()]) dispose(id);
@@ -855,7 +943,7 @@ const logger = getLogger(["split-view"]);
             }
         }
         function create(id: string) {
-            const c = { id, el: el("section", "cb-split-col"), body: el("div", "cb-split-body"), frame: null, poll: 0 } as Column;
+            const c = { id, el: el("section", "cb-split-col"), body: el("div", "cb-split-body"), frame: null, poll: 0, chips: [] as HTMLDivElement[] } as Column;
             c.el.dataset.id = id;
             const head = (c.head = el("div", "cb-split-head"));
             c.pos = el("span", "cb-split-pos");
@@ -947,6 +1035,7 @@ const logger = getLogger(["split-view"]);
                 c.frame.src = "about:blank";
                 c.frame = null;
             }
+            for (const chip of c.chips) chip.remove();
             c.el.remove();
         }
         function gesture(fromCol: string | null) {
