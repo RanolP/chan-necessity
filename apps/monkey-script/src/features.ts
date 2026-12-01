@@ -5,6 +5,7 @@ import "./clip-for-firefox/firefox-ua.ts";
 import "./shared/split-context.ts";
 import "./deny-grid/index.ts";
 import "./auto-claim-logs/index.ts";
+import "./cleanbot-reveal/index.ts";
 import "./bookmarks/index.ts";
 import "./shared/audio.ts";
 import "./sound-panning/index.ts";

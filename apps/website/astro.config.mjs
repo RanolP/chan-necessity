@@ -23,6 +23,7 @@ export default defineConfig({
                     items: [
                         { label: "1080p 화질", slug: "features/deny-grid" },
                         { label: "통나무 파워 자동 수집", slug: "features/auto-claim-logs" },
+                        { label: "클린봇 가림 보기", slug: "features/cleanbot-reveal" },
                         { label: "북마크와 다시보기 타임라인", slug: "features/bookmarks" },
                         { label: "실시간 자막", slug: "features/subtitles" },
                         { label: "스플릿 뷰", slug: "features/split-view" },
