@@ -194,10 +194,10 @@ const logger = getLogger(["split-view"]);
             #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_alarm_"] { grid-area: alarm; justify-self: start; }
             #layout-body main > [class*="_details_"] [class*="_control_"] > :last-child { grid-area: more; justify-self: start; }
             #layout-body main > [class*="_details_"] [class*="_control_"] > button[class*="_solid_"]:not([class*="_purple_"]) { grid-area: sub; width: auto !important; }
-            #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_purple_"] { grid-area: gift; width: auto !important; }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_purple_"] { grid-area: gift; width: auto !important; padding-inline: 11px 13px !important; }
             /* 구독 선물 reads 선물: the label's own text shrinks to nothing (it stays the button's accessible name) and ::after draws 선물. */
             #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_purple_"] > span { font-size: 0 !important; }
-            #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_purple_"] > span::after { content: "선물"; font-size: 14px; }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_purple_"] > span::after { content: "선물"; font-size: 14px; position: relative; top: 2.5px; }
             /* A toggle that is on (팔로잉, 구독중, 알림; marked by markPressed) sits sunk into the row like the header's
                search box: 30% black glass, inset shadows and a 1px rim, drawn inside so the button keeps its size. */
             #layout-body main > [class*="_details_"] button[data-cb-pressed] {
