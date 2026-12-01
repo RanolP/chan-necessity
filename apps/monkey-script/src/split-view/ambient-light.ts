@@ -73,10 +73,12 @@ export const ambientParams = {
     minLum: null as number | null,
     // Ceiling on that luminance, 0..1, so no light reaches white.
     maxLum: 0.85,
+    // Time constant, in ms, of the shown light's easing toward the last draw on every display frame; 0 snaps.
+    smoothMs: 100,
 };
 
 const KEY_ON = "split.ambient";
-const FPS = 8;
+const FPS = 15;
 const FPS_REDUCED = 2;
 const MAX_SOURCES = 3;
 // How often a page with nothing to draw (hidden, paused, off) looks again.
@@ -210,11 +212,50 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
     let canvas: HTMLCanvasElement | null = null;
     let ctx: CanvasRenderingContext2D | null = null;
     let image: ImageData | null = null;
+    // Draws land in target; every display frame eases shown toward it and
+    // paints view, so the light flows between the draws instead of stepping.
+    // Both hold premultiplied RGBA, so a cell fading in or out keeps its hue.
+    let view: ImageData | null = null;
+    let target: Float32Array | null = null;
+    let shown: Float32Array | null = null;
+    let raf = 0;
+    let lastPaint = 0;
     let blank = true;
     const sources = new Map<HTMLIFrameElement, Source>();
+    function resetEase() {
+        cancelAnimationFrame(raf);
+        raf = 0;
+        lastPaint = 0;
+        target = shown = null;
+    }
+    function ease(t: number) {
+        raf = 0;
+        if (!ctx || !view || !target || !shown) return;
+        const tau = Math.max(0, ambientParams.smoothMs);
+        const k = tau > 0 ? 1 - Math.exp(-(lastPaint ? t - lastPaint : 0) / tau) : 1;
+        lastPaint = t;
+        const d = view.data;
+        let moving = false;
+        for (let i = 0; i < d.length; i += 4) {
+            for (let c = 0; c < 4; c++) {
+                const v = shown[i + c]! + (target[i + c]! - shown[i + c]!) * k;
+                shown[i + c] = v;
+                if (Math.abs(target[i + c]! - v) > 0.5) moving = true;
+            }
+            const a = shown[i + 3]!;
+            d[i] = a > 0 ? (shown[i]! * 255) / a : 0;
+            d[i + 1] = a > 0 ? (shown[i + 1]! * 255) / a : 0;
+            d[i + 2] = a > 0 ? (shown[i + 2]! * 255) / a : 0;
+            d[i + 3] = a;
+        }
+        ctx.putImageData(view, 0, 0);
+        if (moving) raf = requestAnimationFrame(ease);
+        else lastPaint = 0;
+    }
     function drop() {
         canvas?.remove();
-        canvas = ctx = image = null;
+        canvas = ctx = image = view = null;
+        resetEase();
         blank = true;
         sources.clear();
         document.documentElement.classList.remove("cb-ambient-on");
@@ -283,6 +324,8 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         if (canvas!.width !== w || canvas!.height !== h || !image) {
             Object.assign(canvas!, { width: w, height: h });
             image = ctx!.createImageData(w, h);
+            view = ctx!.createImageData(w, h);
+            resetEase();
         }
         const out = image.data;
         const cw = vw / w;
@@ -437,7 +480,18 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
             } else out[o] = out[o + 1] = out[o + 2] = out[o + 3] = 0;
             o += 4;
         }
-        ctx!.putImageData(image, 0, 0);
+        const fresh = !target;
+        target ??= new Float32Array(out.length);
+        for (let i = 0; i < out.length; i += 4) {
+            const a = out[i + 3]! / 255;
+            target[i] = out[i]! * a;
+            target[i + 1] = out[i + 1]! * a;
+            target[i + 2] = out[i + 2]! * a;
+            target[i + 3] = out[i + 3]!;
+        }
+        // A new canvas starts at the draw itself; later draws are eased into.
+        if (fresh) shown = target.slice();
+        if (!raf) raf = requestAnimationFrame(ease);
     }
 
     // Boxes are measured on every draw, so a resize, a scrolled grid or a
@@ -496,6 +550,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
                     draws++;
                     wait = 1000 / (reduced.matches ? FPS_REDUCED : FPS);
                 } else if (!blank) {
+                    resetEase();
                     ctx!.clearRect(0, 0, canvas.width, canvas.height);
                     blank = true;
                 }
