@@ -154,7 +154,9 @@ const logger = getLogger(["split-view"]);
             #layout-body main > :not(:first-child, [class*="_details_"]), #layout-body main > :first-child > :not(:first-child, [class*="_details_"]) { display: none !important; }
             /* The column header already shows the avatar, name and follower count, so the row keeps only the buttons,
                right-aligned like Chzzk's own. Chzzk's title block (stream title, category, tags) stays under the picture. */
-            #layout-body main > [class*="_details_"] { padding: 16px min(30px, 4vw) !important; }
+            #layout-body main > [class*="_details_"] { padding: 16px 16px 16px min(30px, 4vw) !important; }
+            /* The column header's tag carries the live state (and the 타임머신 delay), so the player's own LIVE badge goes. */
+            .player_header em[class*="_live_"] { display: none !important; }
             /* The header shows the viewer count; the block's count and stream time go (still read by restat). */
             #layout-body main > :first-child > [class*="_details_"] [class*="_data_"] { display: none !important; }
             /* The stream title keeps one line; a longer one drifts to its end and back (driftTitle). */
@@ -171,7 +173,37 @@ const logger = getLogger(["split-view"]);
             #layout-body main > [class*="_details_"] :is([class*="_thumbnail_"], [class*="_channel_"], [class*="_nudge_"]:empty) { display: none !important; }
             /* Chzzk turns this row into a column below some width, hence both axes. */
             #layout-body main > [class*="_details_"] [class*="_inner_"] { flex: 1 1 auto !important; justify-content: flex-end !important; align-items: flex-end !important; }
-            #layout-body main > [class*="_details_"] [class*="_control_"] { flex-wrap: wrap !important; justify-content: flex-end !important; }
+            /* Two rows: 팔로잉, 알림, 더보기 over 구독 중, 구독 선물. 팔로잉 and 구독 중 share the first column at one
+               width; 구독 선물 spans the other two. The middle column is the bell's 34px, so the spanning 구독 선물
+               cannot widen it and every gap stays 8px; row 1 may end short of row 2. */
+            #layout-body main > [class*="_details_"] [class*="_control_"] {
+                display: grid !important; grid-template-columns: auto 34px auto !important; justify-content: end !important;
+                grid-template-areas: "follow alarm more" "sub gift gift" !important; gap: 8px !important;
+            }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > :first-child { grid-area: follow; }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > :first-child > button { width: 100% !important; }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_alarm_"] { grid-area: alarm; justify-self: start; }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > :last-child { grid-area: more; justify-self: start; }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > button[class*="_solid_"]:not([class*="_purple_"]) { grid-area: sub; width: auto !important; }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_purple_"] { grid-area: gift; width: auto !important; }
+            /* 구독 선물 reads 선물: the label's own text shrinks to nothing (it stays the button's accessible name) and ::after draws 선물. */
+            #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_purple_"] > span { font-size: 0 !important; }
+            #layout-body main > [class*="_details_"] [class*="_control_"] > [class*="_purple_"] > span::after { content: "선물"; font-size: 14px; }
+            /* A toggle that is on (팔로잉, 구독중, 알림; marked by markPressed) sits sunk into the row like the header's
+               search box: 30% black glass, inset shadows and a 1px rim, drawn inside so the button keeps its size. */
+            #layout-body main > [class*="_details_"] button[data-cb-pressed] {
+                background-color: rgb(0 0 0 / 0.3) !important;
+                backdrop-filter: blur(12px) !important;
+                box-shadow: inset 0 2px 6px rgb(0 0 0 / 0.6), inset 0 -1px 0 rgb(255 255 255 / 0.06), inset 0 0 0 1px var(--sem-color-border-neutral-weak) !important;
+            }
+            /* Chzzk's title block on the left, the channel row's buttons on its right, under the picture. */
+            #layout-body main { display: grid !important; grid-template-columns: minmax(0, 1fr) auto !important; align-items: start !important; }
+            #layout-body main > :first-child { display: contents !important; }
+            #layout-body main > :first-child > :first-child { grid-column: 1 / -1 !important; }
+            /* Both start at the row's top, and the title's first line centres on the 팔로잉 row: the button row's 16px
+               padding plus half a 34px button, less half the title's 28px line. */
+            #layout-body main > :first-child > [class*="_details_"] { grid-column: 1 !important; min-width: 0 !important; padding-top: 19px !important; padding-left: 16px !important; }
+            #layout-body main > [class*="_details_"] { grid-column: 2 !important; }
             #layout-body main > [class*="_details_"] button { white-space: nowrap !important; }
             #layout-body main > :first-child, #layout-body main > :first-child > :first-child { width: 100% !important; max-width: none !important; }
             /* Chzzk's wide view mode makes the player box 100vh tall: the video letterboxes inside it while the
@@ -183,21 +215,19 @@ const logger = getLogger(["split-view"]);
             }
             @media (min-width: ${FRAME_WIDE}px) {
                 #layout-body > section > div { flex-direction: row !important; }
+                /* The player's row starts 16:9 and gives up only the height the title and button row needs, so that row
+                   sits right under the picture and main centres the two together; the player is the largest 16:9 box left. */
                 #layout-body > section > div > main {
-                    flex: 1 1 0 !important; height: 100% !important; display: flex !important; flex-direction: column !important;
-                    justify-content: center !important; background: #000 !important;
+                    flex: 1 1 0 !important; height: 100% !important;
+                    grid-template-rows: ${HEAD_H}px minmax(0, max-content) auto !important; align-content: center !important; background: #000 !important;
                 }
-                /* The player's box starts 16:9 and gives up only the height the channel row needs, so the row sits right
-                   under the picture and main centres the two together; the player is the largest 16:9 box left in it. */
-                /* The player and Chzzk's title block under it join main's column, so the block takes its height from the player too. */
-                #layout-body main > :first-child { display: contents !important; }
                 #layout-body main > :first-child > :first-child {
-                    flex: 0 1 auto !important; aspect-ratio: 16 / 9 !important; min-height: 0 !important; container-type: size !important;
+                    aspect-ratio: 16 / 9 !important; height: 100% !important; min-height: 0 !important; container-type: size !important;
                     display: flex !important; flex-direction: column !important; justify-content: center !important;
                 }
                 #layout-body main > :first-child > :first-child > :first-child { width: min(100cqw, 100cqh * 16 / 9) !important; height: auto !important; margin: 0 auto !important; }
                 /* The column header's slot, centred with the picture and the row: the host lays the header over it (floatHeads). */
-                #layout-body main::before { content: "" !important; display: block !important; flex: none !important; height: ${HEAD_H}px !important; }
+                #layout-body main::before { content: "" !important; display: block !important; grid-column: 1 / -1 !important; height: ${HEAD_H}px !important; }
                 #aside-chatting { flex: none !important; width: 353px !important; height: 100% !important; }
             }
         `);
@@ -261,6 +291,18 @@ const logger = getLogger(["split-view"]);
                         : null,
             };
         }, 500);
+        // The channel row's toggles that are on get data-cb-pressed for the
+        // sunken style: 팔로잉 and 구독중 are _secondary_ while on, and the
+        // bell differs only in its hidden label ("알림 끄기" while on).
+        const markPressed = () => {
+            const row = document.querySelector('#layout-body main > [class*="_details_"] [class*="_control_"]');
+            if (!row) return;
+            const on = new Set<Element>(row.querySelectorAll(':scope > :first-child > button[class*="_secondary_"], :scope > button[class*="_solid_"][class*="_secondary_"]'));
+            const bell = row.querySelector('[class*="_alarm_"]');
+            if (bell?.querySelector(".blind")?.textContent?.trim() === "알림 끄기") on.add(bell);
+            for (const button of row.querySelectorAll("button")) button.toggleAttribute("data-cb-pressed", on.has(button));
+        };
+        setInterval(markPressed, 500);
         // Chzzk's player answers a refused autoplay by muting itself, and its
         // volume listener saves that as player-volume-muted, which every
         // column and every later visit starts from. A mute from a frame the
@@ -553,6 +595,14 @@ const logger = getLogger(["split-view"]);
     }
     // </pure>
 
+    // Under a second in ms, under a minute in tenths of a second, then "00m 00s".
+    const delayText = (ms: number) => {
+        if (ms < 999.5) return `${Math.round(ms)}ms`;
+        if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`;
+        const s = Math.floor(ms / 1000);
+        return `${String(Math.floor(s / 60)).padStart(2, "0")}m ${String(s % 60).padStart(2, "0")}s`;
+    };
+
     addStyle(`
         .cb-split-root, .cb-split-menu, .cb-split-dialog {
             --cbs-bg: #f5f6f8; --cbs-panel: #ffffff; --cbs-raised: #eef0f3; --cbs-line: #dfe1e6;
@@ -728,10 +778,36 @@ const logger = getLogger(["split-view"]);
                 } catch (error) {
                     logger.error`stats read failed ${c.id} ${error}`;
                 }
-                if (c.stat.textContent === text) continue;
-                c.stat.textContent = text;
-                c.stat.title = text;
+                if (c.stat.textContent !== text) {
+                    c.stat.textContent = text;
+                    c.stat.title = text;
+                }
+                if (c.frame) relive(c);
             }
+        }
+        // 타임머신 (Chzzk's rewind on a live player): the player carries
+        // timemachine_mode whenever rewind is available, even at the live
+        // edge; its 실시간 button loses .on (red dot) once the viewer is
+        // behind. The tag then loses its red too and shows how far behind
+        // the live edge (the end of the seekable range) the playhead sits.
+        function relive(c: Column) {
+            let behind: number | null = null;
+            try {
+                const doc = c.frame?.contentDocument;
+                if (doc?.querySelector(".chzzk_player.timemachine_mode .live_time_button:not(.on)")) {
+                    const video = doc.querySelector<HTMLVideoElement>("#layout-body main video");
+                    const range = video && (video.seekable.length ? video.seekable : video.buffered);
+                    const edge = range?.length ? range.end(range.length - 1) : NaN;
+                    behind = video && Number.isFinite(edge) ? Math.max(0, edge - video.currentTime) * 1000 : NaN;
+                }
+            } catch (error) {
+                logger.error`live delay read failed ${c.id} ${error}`;
+            }
+            const text = behind === null ? "LIVE" : Number.isNaN(behind) ? "LIVE ?" : `LIVE ${delayText(behind)}`;
+            const cls = behind === null ? "cb-split-tag cb-split-tag--live" : "cb-split-tag";
+            if (c.live.textContent !== text) c.live.textContent = text;
+            if (c.live.className !== cls) c.live.className = cls;
+            c.live.title = behind === null ? "" : "타임머신: 라이브보다 늦게 보는 중";
         }
         function retitle() {
             const names = cols.map((id) => columns.get(id)?.name.textContent ?? id.slice(0, 8));
