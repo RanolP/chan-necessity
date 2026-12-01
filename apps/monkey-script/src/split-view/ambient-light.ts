@@ -77,10 +77,6 @@ export const ambientParams = {
     // draw; 0 snaps. One draw interval (1000 / 15) arrives just as the next draw lands, so the light
     // flows without trailing the picture by more than that one interval.
     smoothMs: 67,
-    // Most eased paints per second. Each paint makes every backdrop-filter over the light blur again,
-    // and with a live picture a new draw lands before the last one is reached, so uncapped it runs at
-    // the display's rate.
-    easeFps: 30,
 };
 
 const KEY_ON = "split.ambient";
@@ -225,28 +221,51 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
     let shown: Float32Array | null = null;
     let from: Float32Array | null = null;
     let drawnAt = 0;
-    let raf = 0;
-    let lastPaint = 0;
     let blank = true;
     const sources = new Map<HTMLIFrameElement, Source>();
-    function resetEase() {
+    // The eased light is painted when a column's picture shows a new frame
+    // (the first playing column's video, the clock), so the light changes
+    // in step with the picture: 30 paints a second for a 30 fps stream, not
+    // the display's 143. Each paint makes every backdrop-filter over the
+    // light blur again. With no playing column (every source fading out)
+    // it falls back to display frames.
+    let clock: HTMLVideoElement | null = null;
+    let raf = 0;
+    let vfc: { video: HTMLVideoElement; id: number } | null = null;
+    // A stream that stalls while still "playing" sends no frames; past this the light moves on display frames.
+    const STALL_MS = 100;
+    let stall = 0;
+    function unschedule() {
         cancelAnimationFrame(raf);
-        raf = 0;
-        lastPaint = 0;
+        if (vfc) vfc.video.cancelVideoFrameCallback(vfc.id);
+        clearTimeout(stall);
+        raf = stall = 0;
+        vfc = null;
+    }
+    function schedule() {
+        if (raf || vfc) return;
+        // The callback's own timestamp is on the column frame's clock; ease reads the page's.
+        const tick = () => {
+            unschedule();
+            ease(performance.now());
+        };
+        if (clock && playing(clock)) {
+            vfc = { video: clock, id: clock.requestVideoFrameCallback(tick) };
+            stall = setTimeout(() => {
+                if (vfc) vfc.video.cancelVideoFrameCallback(vfc.id);
+                vfc = null;
+                raf = requestAnimationFrame(tick);
+            }, STALL_MS);
+        } else raf = requestAnimationFrame(tick);
+    }
+    function resetEase() {
+        unschedule();
         target = shown = from = null;
     }
     function ease(t: number) {
-        raf = 0;
         if (!ctx || !view || !target || !shown || !from) return;
-        // Half a display frame of slack, so a 30 fps cap on a 60 Hz display paints every other frame.
-        if (lastPaint && t - lastPaint < 1000 / Math.max(1, ambientParams.easeFps) - 4) {
-            raf = requestAnimationFrame(ease);
-            return;
-        }
         const span = Math.max(0, ambientParams.smoothMs);
-        // rAF's t is the frame's start, which can precede the draw that set drawnAt.
         const k = span > 0 ? Math.min(1, Math.max(0, t - drawnAt) / span) : 1;
-        lastPaint = t;
         const d = view.data;
         const moving = k < 1;
         for (let i = 0; i < d.length; i += 4) {
@@ -258,8 +277,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
             d[i + 3] = a;
         }
         ctx.putImageData(view, 0, 0);
-        if (moving) raf = requestAnimationFrame(ease);
-        else lastPaint = 0;
+        if (moving) schedule();
     }
     function drop() {
         canvas?.remove();
@@ -503,7 +521,9 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         from ??= new Float32Array(out.length);
         from.set(shown!);
         drawnAt = performance.now();
-        if (!raf) raf = requestAnimationFrame(ease);
+        // Re-armed on every draw, so a clock that paused or left since the last one is replaced.
+        unschedule();
+        schedule();
     }
 
     // Boxes are measured on every draw, so a resize, a scrolled grid or a
@@ -532,6 +552,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
                 const fade = dt / Math.max(1, ambientParams.fadeMs);
                 const frames = [...grid.querySelectorAll<HTMLIFrameElement>(".cb-split-body > iframe")].slice(0, MAX_SOURCES);
                 const lit = new Set<Source>();
+                clock = null;
                 for (const f of frames) {
                     const video = f.contentDocument?.querySelector<HTMLVideoElement>("#layout-body main video");
                     const v = video && videoRect(video);
@@ -546,6 +567,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
                     if (playing(video) && sample(s, video)) {
                         s.level = 1;
                         lit.add(s);
+                        clock ??= video;
                     }
                 }
                 // Paused, ended, offline, not yet loaded or gone: fade out.
