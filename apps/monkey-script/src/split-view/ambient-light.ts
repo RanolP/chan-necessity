@@ -75,6 +75,9 @@ export const ambientParams = {
     maxLum: 0.85,
     // Time constant, in ms, of the shown light's easing toward the last draw on every display frame; 0 snaps.
     smoothMs: 100,
+    // Most eased paints per second. Each paint makes every backdrop-filter over the light blur again,
+    // and with a live picture the easing never settles, so uncapped it runs at the display's rate.
+    easeFps: 30,
 };
 
 const KEY_ON = "split.ambient";
@@ -229,6 +232,11 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
     function ease(t: number) {
         raf = 0;
         if (!ctx || !view || !target || !shown) return;
+        // Half a display frame of slack, so a 30 fps cap on a 60 Hz display paints every other frame.
+        if (lastPaint && t - lastPaint < 1000 / Math.max(1, ambientParams.easeFps) - 4) {
+            raf = requestAnimationFrame(ease);
+            return;
+        }
         const tau = Math.max(0, ambientParams.smoothMs);
         const k = tau > 0 ? 1 - Math.exp(-(lastPaint ? t - lastPaint : 0) / tau) : 1;
         lastPaint = t;
