@@ -31,9 +31,9 @@ const logger = getLogger(["split-view", "ambient-light"]);
 // A source that stops playing fades out over ambientParams.fadeMs.
 // The canvas is drawn at a fraction of the viewport and stretched by CSS.
 // While it is on, the columns and the frames' pages behind the player turn
-// transparent to let it through, and every panel over the light (Chzzk's
-// header and sidebar, the split bar, the column headers, each frame's chat
-// panel) keeps 30% of its own background. A row in the player settings
+// transparent to let it through, as does Chzzk's sidebar, and every other
+// panel over the light (Chzzk's header, the split bar, the column headers,
+// each frame's chat panel) keeps 30% of its own background. A row in the player settings
 // menu turns it off for every column (saved, default on).
 declare global {
     interface Window {
@@ -103,9 +103,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         .cb-ambient-layer { position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none; }
         html.cb-ambient-on .cb-split-root, html.cb-ambient-on .cb-split-col { background: transparent; }
         html.cb-ambient-on .cb-split-head { background: color-mix(in srgb, var(--cbs-panel) 30%, transparent); }
-        html.cb-ambient-on #sidebar > div {
-            background-color: color-mix(in srgb, var(--sem-color-background-neutral-base) 30%, transparent) !important;
-        }
+        html.cb-ambient-on #sidebar > div { background-color: transparent !important; }
         /* The header as two powerline segments of raised frosted glass, |||) round the logo
            group and (||| round the right-hand buttons, with the light showing between them
            (the search box is the sunken glass). Chzzk's header is a fixed 60px tall with 20px
