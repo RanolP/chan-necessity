@@ -30,6 +30,7 @@ export interface SplitContext {
     frame: boolean;
     col: string | null;
     isHost(): boolean;
+    enterHost(): void;
     panRange(): PanRange | null;
     sttHere(): boolean;
     hub(): SttHub | null;
@@ -48,13 +49,17 @@ export const cbSplit: SplitContext = (() => {
     const frame = !!el?.dataset?.cbCol;
     const onSplitPath = () => LIVE_RE.test(location.pathname) || location.pathname === HOST_PATH;
     // Decided at document-start, before split-view rewrites the address to
-    // boot the shell. Leaving for another page through Chzzk's router ends it.
-    const booted = !frame && window.top === window && onSplitPath();
+    // boot the shell, or later when split-view boots it in place (enterHost).
+    // Leaving for another page through Chzzk's router ends it.
+    let booted = !frame && window.top === window && onSplitPath();
     return {
         HOST_PATH,
         frame,
         col: frame ? (el?.dataset.cbCol ?? null) : null,
         isHost: () => booted && onSplitPath(),
+        enterHost: () => {
+            booted = !frame && window.top === window;
+        },
         panRange: () => {
             if (!frame || !el) return null;
             const num = (v: string | undefined, fallback: number) => {

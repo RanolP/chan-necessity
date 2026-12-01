@@ -209,7 +209,110 @@ const logger = getLogger(["split-view"]);
         };
         window.addEventListener("pointerdown", relay, true);
         window.addEventListener("keydown", relay, true);
+        // Chzzk's player answers a refused autoplay by muting itself, and its
+        // volume listener saves that as player-volume-muted, which every
+        // column and every later visit starts from. A mute from a frame the
+        // viewer never touched is that fallback, not their choice: unsaved.
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (this: Storage, key: string, value: string) {
+            if (key === "player-volume-muted" && value === "true" && !navigator.userActivation?.hasBeenActive) {
+                logger.info`kept the autoplay fallback mute of ${cbSplit.col} unsaved`;
+                return;
+            }
+            return setItem.call(this, key, value);
+        };
+        rulesButton();
         return;
+    }
+
+    // ---- 칸 채팅: 헤더 대신 채팅 버튼 왼쪽의 규칙 버튼 -----------------------
+    // A column's chat drops Chzzk's header (title, 채팅 접기, the ⋮ 더보기
+    // 메뉴). The header stays in the DOM, only out of sight, because the one
+    // item of its ⋮ menu kept is 채팅 규칙: a button left of the 채팅 send
+    // button opens it the way a viewer would, through ⋮ and the item, so
+    // Chzzk's own rules popup (role=alertdialog) shows. The menu renders
+    // inside the hidden header, so it never shows meanwhile.
+    function rulesButton() {
+        const HEAD = '#aside-chatting > div:has(> div > button[aria-label="채팅 접기"], > div > button[aria-label="더보기 메뉴"])';
+        const SEND = "#aside-chatting #send_chat_or_donate";
+        const RULES = "채팅 규칙";
+        // Lucide "send-horizontal" (lucide-static 1.73.0, ISC); Chzzk ships no paper plane of its own.
+        const SEND_ICON = `data:image/svg+xml,${encodeURIComponent(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z"/><path d="M6 12h16"/></svg>',
+        )}`;
+        addStyle(`
+            ${HEAD} { position: absolute !important; width: 1px !important; height: 1px !important; overflow: hidden !important;
+                clip-path: inset(50%) !important; opacity: 0 !important; pointer-events: none !important; }
+            /* The send button's margin-left: auto now pushes the pair; the gap and colour are the donation icons'
+               (5px apart, content-neutral-cool-strong from their ._action_ group). */
+            #aside-chatting .cb-chat-rules { flex: none; margin-left: auto; margin-right: 5px; color: var(--sem-color-content-neutral-cool-strong, #c9cedc); }
+            .cb-chat-rules + * { margin-left: 0 !important; }
+            .cb-chat-rules svg { display: block; margin: auto; }
+            /* Chzzk anchors the rules dialog 99px above the panel's bottom and lets it grow upward; a column's
+               panel is short, so a long rule text would run past its top. Capped, its contents scroll. */
+            #aside-chatting > [role="alertdialog"] { max-height: calc(100% - 109px); display: flex; flex-direction: column; }
+            #aside-chatting > [role="alertdialog"] > [class*="_contents_"] { min-height: 0; overflow-y: auto; }
+            /* 채팅 itself becomes a bare paper plane the rules button's size: green while it can send,
+               Chzzk's disabled grey while it holds it disabled (empty input). Its text node stays React's, only
+               out of sight, so it still reads "채팅" to a screen reader. */
+            ${SEND} { flex: none; width: 28px !important; height: 28px !important; min-width: 0 !important; padding: 0 !important;
+                font-size: 0 !important; background: none !important; border-radius: 6px;
+                color: var(--sem-color-content-brand-strong, #00ffa3) !important; }
+            /* Only the colour of Chzzk's own disabled send button (its ._solid._primary:disabled rule). */
+            ${SEND}:disabled { color: var(--sem-color-content-neutral-warm-base, #6d6e70) !important; }
+            /* Hover as the row's icon buttons: a 5% white wash (measured on 후원하기's icons). */
+            ${SEND}:hover:not(:disabled) { background: rgba(255, 255, 255, 0.05) !important; }
+            ${SEND}::before { content: ""; display: block; width: 20px; height: 20px; margin: auto; background-color: currentColor;
+                -webkit-mask: url("${SEND_ICON}") center / contain no-repeat; mask: url("${SEND_ICON}") center / contain no-repeat; }
+        `);
+        // Chzzk's megaphone from its ⋮ menu item 채팅 규칙; the mask id is
+        // made unique since the icon sits beside the menu's own copy.
+        const maskId = `cb-chat-rules-mask-${Math.random().toString(36).slice(2)}`;
+        const ICON = `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><mask id="${maskId}" width="20" height="20" x="0" y="0" maskUnits="userSpaceOnUse" style="mask-type: alpha;"><path fill="#0E0F10" d="M7.764 13.823v.25a1.94 1.94 0 0 0 3.585 1.031l1.352.484a3.357 3.357 0 0 1-6.353-1.514v-.758l1.416.507Z"></path><path fill="#0E0F10" fill-rule="evenodd" d="m4.516 9.737 10.965 3.935V4.097L4.516 7.807v1.93Zm-1.417-4.01a.7.7 0 1 1 1.4 0v.59l11.129-3.765a.962.962 0 0 1 1.27.91V14.32a.962.962 0 0 1-1.287.905L4.5 11.236v.843a.699.699 0 1 1-1.4 0V5.728Z" clip-rule="evenodd"></path></mask><g mask="url(#${maskId})"><path fill="currentColor" d="M0 0h20v20H0z"></path></g></svg>`;
+        const findItem = (head: Element) => [...head.querySelectorAll("button")].find((b) => b.textContent?.trim() === RULES);
+        const open = async () => {
+            const head = document.querySelector(HEAD);
+            const more = head?.querySelector<HTMLButtonElement>('button[aria-label="더보기 메뉴"]');
+            if (!head || !more) return logger.warn`chat rules: no ⋮ menu in the chat header`;
+            if (more.getAttribute("aria-expanded") !== "true") more.click();
+            let item = findItem(head);
+            for (let i = 0; !item && i < 20; i++) {
+                await new Promise((r) => setTimeout(r, 50));
+                item = findItem(head);
+            }
+            if (!item) return logger.warn`chat rules: no ${RULES} item in the ⋮ menu`;
+            item.click();
+            // The rules dialog belongs to the open menu: ⋮ again would close
+            // both (Esc closes neither), so the menu stays open, out of sight
+            // in the hidden header, until the dialog is gone.
+            const aside = document.getElementById("aside-chatting");
+            if (!aside) return;
+            let shown = !!aside.querySelector('[role="alertdialog"]');
+            const closeMenu = new MutationObserver(() => {
+                if (aside.querySelector('[role="alertdialog"]')) return void (shown = true);
+                if (!shown) return;
+                closeMenu.disconnect();
+                if (more.getAttribute("aria-expanded") === "true") more.click();
+            });
+            closeMenu.observe(aside, { childList: true, subtree: true });
+        };
+        const place = () => {
+            const send = document.querySelector<HTMLElement>(SEND);
+            if (!send || send.previousElementSibling?.classList.contains("cb-chat-rules")) return;
+            const button = document.createElement("button");
+            button.type = "button";
+            // Drawn like the icon buttons of the same row (후원하기's two).
+            const twin = send.parentElement?.querySelector<HTMLButtonElement>('button[aria-haspopup="true"][style*="28px"]');
+            button.className = `${twin?.className ?? ""} cb-chat-rules`;
+            button.style.cssText = "width: 28px; height: 28px;";
+            button.setAttribute("aria-label", RULES);
+            button.title = RULES;
+            button.innerHTML = ICON;
+            button.addEventListener("click", () => void open());
+            send.before(button);
+        };
+        place();
+        new MutationObserver(place).observe(document, { childList: true, subtree: true });
     }
     if (window.top !== window) return;
 
@@ -243,12 +346,29 @@ const logger = getLogger(["split-view"]);
         };
         new MutationObserver((_, observer) => restore() && observer.disconnect()).observe(document, { childList: true, subtree: true });
     }
+    // The same boot without a reload, for a split address entered from
+    // another page of the tab: a popstate sends the router to /cbsplit, and
+    // the router reads the address while handling it, so the real one can
+    // come back at once.
+    function enterInPlace() {
+        const url = here() + location.hash;
+        cbSplit.enterHost();
+        boot.active = true;
+        boot.ready = false;
+        rawReplace(history.state, "", cbSplit.HOST_PATH);
+        dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
+        rawReplace(history.state, "", url);
+        boot.ready = true;
+        logger.info`booted the shell in place for ${url}`;
+        if (host.mounted()) host.set(colsFromUrl(location), "none");
+        else tick();
+    }
     // A live page the router reaches by itself would render a player in
-    // the top page, so it loads afresh and boots as a host instead. Not
-    // while a boot is still pending: a boot that never lands cannot loop.
-    for (const [name, raw, go] of [
-        ["pushState", rawPush, (href: string) => location.assign(href)],
-        ["replaceState", rawReplace, (href: string) => location.replace(href)],
+    // the top page, so the router is sent back to the shell right after
+    // its own navigation finishes. Not while a boot is still pending.
+    for (const [name, raw] of [
+        ["pushState", rawPush],
+        ["replaceState", rawReplace],
     ] as const) {
         history[name] = (state: unknown, unused: string, url?: string | URL | null) => {
             if (url != null && (!boot.active || boot.ready)) {
@@ -256,8 +376,10 @@ const logger = getLogger(["split-view"]);
                 // The router still believes it sits at /cbsplit.
                 if (boot.ready && next.pathname === cbSplit.HOST_PATH) return raw(state, unused, here());
                 if (next.origin === location.origin && LIVE_RE.test(next.pathname) && next.pathname + next.search !== here()) {
-                    logger.info`router ${name} ${next.href}: reloading as a split host`;
-                    return go(next.href);
+                    logger.info`router ${name} ${next.href}: entering as a split host`;
+                    raw(state, unused, url);
+                    queueMicrotask(enterInPlace);
+                    return;
                 }
             }
             return raw(state, unused, url);
@@ -271,7 +393,7 @@ const logger = getLogger(["split-view"]);
             if (!boot.ready || !cbSplit.isHost()) return;
             event.stopImmediatePropagation();
             if (host.mounted()) host.set(colsFromUrl(location), "none");
-            else location.reload();
+            else enterInPlace();
         },
         true,
     );
@@ -394,11 +516,6 @@ const logger = getLogger(["split-view"]);
         .cb-split-root [hidden] { display: none !important; }
         html.cb-split-on #layout-body > * { visibility: hidden !important; }
         .cb-split-root { position: fixed; right: 0; bottom: 0; z-index: 50; display: flex; flex-direction: column; background: var(--cbs-bg); min-width: 0; }
-        .cb-split-bar { flex: none; display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 12px; border-bottom: 1px solid var(--cbs-line); }
-        .cb-split-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
-        .cb-split-title svg { color: var(--cbs-accent); }
-        .cb-split-count { font-size: 12px; color: var(--cbs-sub); font-weight: 500; }
-        .cb-split-spacer { flex: 1; }
         .cb-split-btn { appearance: none; border: 0; border-radius: 8px; height: 32px; padding: 0 12px; font: inherit; font-size: 13px; font-weight: 600;
             background: var(--cbs-raised); color: var(--cbs-text); cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
         .cb-split-btn:hover:not(:disabled) { filter: brightness(1.15); }
@@ -468,9 +585,6 @@ const logger = getLogger(["split-view"]);
         let cols: string[] = [];
         let root: HTMLDivElement | null = null;
         let grid: HTMLDivElement | null = null;
-        let countEl: HTMLSpanElement | null = null;
-        let addBtn: HTMLButtonElement | null = null;
-        let exitBtn: HTMLButtonElement | null = null;
         let emptyEl: HTMLDivElement | null = null;
         const columns = new Map<string, Column>(); // id -> { id, el, body, frame, poll, ... }
 
@@ -478,20 +592,6 @@ const logger = getLogger(["split-view"]);
             cols = colsFromUrl(location);
             if (splitUrl(cols) !== here()) rawReplace(history.state, "", splitUrl(cols));
             root = el("div", "cb-split-root");
-            const bar = el("div", "cb-split-bar");
-            const title = el("div", "cb-split-title");
-            title.innerHTML = ICON;
-            title.append(el("span", "", "스플릿 뷰"));
-            countEl = el("span", "cb-split-count");
-            title.append(countEl);
-            addBtn = el("button", "cb-split-btn cb-split-btn--primary", "+ 채널 추가");
-            addBtn.type = "button";
-            addBtn.addEventListener("click", openDialog);
-            exitBtn = el("button", "cb-split-btn", "나가기");
-            exitBtn.type = "button";
-            exitBtn.title = "왼쪽 칸만 남겨요";
-            exitBtn.addEventListener("click", () => set(cols.slice(0, 1)));
-            bar.append(title, el("div", "cb-split-spacer"), addBtn, exitBtn);
             grid = el("div", "cb-split-grid");
             emptyEl = el("div", "cb-split-empty");
             emptyEl.append(el("div", "", "보고 싶은 채널을 최대 세 개까지 추가하세요."));
@@ -499,7 +599,7 @@ const logger = getLogger(["split-view"]);
             emptyAdd.type = "button";
             emptyAdd.addEventListener("click", openDialog);
             emptyEl.append(emptyAdd);
-            root.append(bar, grid, emptyEl);
+            root.append(grid, emptyEl);
             document.body.append(root);
             document.documentElement.classList.add("cb-split-on");
             place();
@@ -577,9 +677,6 @@ const logger = getLogger(["split-view"]);
                 c.close.hidden = cols.length < 2;
                 if (c.frame) syncFrame(c, p, i === 0);
             });
-            countEl!.textContent = `${cols.length}/${MAX}`;
-            addBtn!.disabled = cols.length >= MAX;
-            exitBtn!.hidden = cols.length < 2;
             retitle();
             grid!.hidden = cols.length === 0;
             emptyEl!.hidden = cols.length > 0;
@@ -820,7 +917,8 @@ const logger = getLogger(["split-view"]);
     function commit(where: "host" | "live" | "other", cols: string[]) {
         if (where === "host") return host.set(cols);
         saveLayout(cols);
-        location.assign(splitUrl(cols));
+        rawPush(history.state, "", splitUrl(cols));
+        enterInPlace();
     }
     function closeMenu() {
         if (!menu) return;
