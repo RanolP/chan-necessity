@@ -61,6 +61,7 @@ interface LiveItem {
 interface Column {
     id: string;
     el: HTMLElement;
+    head: HTMLDivElement;
     body: HTMLDivElement;
     frame: HTMLIFrameElement | null;
     poll: number;
@@ -101,6 +102,7 @@ const logger = getLogger(["split-view"]);
     const KEY_LAYOUT = "split.layout";
     const MAX = 3;
     const FRAME_WIDE = 900;
+    const HEAD_H = 38;
     const SPLIT_PARAM = "cb-split";
     const POS: Record<number, Pos[]> = { 1: ["C"], 2: ["L", "R"], 3: ["L", "C", "R"] };
     const PAN = { L: { min: -1, max: 0, def: -1 }, C: { min: -0.5, max: 0.5, def: 0 }, R: { min: 0, max: 1, def: 1 } };
@@ -149,10 +151,23 @@ const logger = getLogger(["split-view"]);
                 max-width: none !important; min-width: 0 !important; overflow: hidden !important; padding: 0 !important; margin: 0 !important;
             }
             /* main's second child is the channel row with Chzzk's follow, subscribe and gift-subscription buttons. */
-            #layout-body main > :not(:first-child, [class*="_details_"]), #layout-body main > :first-child > :not(:first-child) { display: none !important; }
+            #layout-body main > :not(:first-child, [class*="_details_"]), #layout-body main > :first-child > :not(:first-child, [class*="_details_"]) { display: none !important; }
             /* The column header already shows the avatar, name and follower count, so the row keeps only the buttons,
-               right-aligned like Chzzk's own. Its title block above is hidden, so the row takes that block's padding. */
+               right-aligned like Chzzk's own. Chzzk's title block (stream title, category, tags) stays under the picture. */
             #layout-body main > [class*="_details_"] { padding: 16px min(30px, 4vw) !important; }
+            /* The header shows the viewer count; the block's count and stream time go (still read by restat). */
+            #layout-body main > :first-child > [class*="_details_"] [class*="_data_"] { display: none !important; }
+            /* The stream title keeps one line; a longer one drifts to its end and back (driftTitle). */
+            #layout-body main > :first-child > [class*="_details_"] [class*="_row_"]:has(> h2[class*="_title_"]) { overflow: hidden !important; }
+            #layout-body main > :first-child > [class*="_details_"] h2[class*="_title_"] {
+                flex: none !important; display: inline-block !important; max-width: none !important; white-space: nowrap !important;
+                overflow: visible !important; -webkit-line-clamp: none !important;
+            }
+            @media (prefers-reduced-motion: reduce) {
+                #layout-body main > :first-child > [class*="_details_"] h2[class*="_title_"] {
+                    max-width: 100% !important; overflow: hidden !important; text-overflow: ellipsis;
+                }
+            }
             #layout-body main > [class*="_details_"] :is([class*="_thumbnail_"], [class*="_channel_"], [class*="_nudge_"]:empty) { display: none !important; }
             /* Chzzk turns this row into a column below some width, hence both axes. */
             #layout-body main > [class*="_details_"] [class*="_inner_"] { flex: 1 1 auto !important; justify-content: flex-end !important; align-items: flex-end !important; }
@@ -174,11 +189,15 @@ const logger = getLogger(["split-view"]);
                 }
                 /* The player's box starts 16:9 and gives up only the height the channel row needs, so the row sits right
                    under the picture and main centres the two together; the player is the largest 16:9 box left in it. */
-                #layout-body main > :first-child {
+                /* The player and Chzzk's title block under it join main's column, so the block takes its height from the player too. */
+                #layout-body main > :first-child { display: contents !important; }
+                #layout-body main > :first-child > :first-child {
                     flex: 0 1 auto !important; aspect-ratio: 16 / 9 !important; min-height: 0 !important; container-type: size !important;
                     display: flex !important; flex-direction: column !important; justify-content: center !important;
                 }
-                #layout-body main > :first-child > :first-child { width: min(100cqw, 100cqh * 16 / 9) !important; margin: 0 auto !important; }
+                #layout-body main > :first-child > :first-child > :first-child { width: min(100cqw, 100cqh * 16 / 9) !important; height: auto !important; margin: 0 auto !important; }
+                /* The column header's slot, centred with the picture and the row: the host lays the header over it (floatHeads). */
+                #layout-body main::before { content: "" !important; display: block !important; flex: none !important; height: ${HEAD_H}px !important; }
                 #aside-chatting { flex: none !important; width: 353px !important; height: 100% !important; }
             }
         `);
@@ -209,6 +228,39 @@ const logger = getLogger(["split-view"]);
         };
         window.addEventListener("pointerdown", relay, true);
         window.addEventListener("keydown", relay, true);
+        // A stream title wider than its row drifts to its end and back at
+        // one speed whatever its length, resting at each end; one that fits
+        // stays still. Re-measured as the title or the column width changes.
+        const DRIFT_PX_S = 30;
+        const DRIFT_REST_S = 3;
+        const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+        let drift: { title: Element; overflow: number; anim: Animation | null } | null = null;
+        setInterval(() => {
+            const title = document.querySelector('#layout-body main > :first-child > [class*="_details_"] h2[class*="_title_"]');
+            const row = title?.parentElement;
+            const overflow = title && row && !reducedMotion.matches ? Math.max(0, Math.round(title.scrollWidth - row.clientWidth)) : 0;
+            if (drift?.title === title && drift.overflow === overflow) return;
+            drift?.anim?.cancel();
+            const total = (overflow / DRIFT_PX_S + 2 * DRIFT_REST_S) * 1000;
+            const rest = (DRIFT_REST_S * 1000) / total;
+            const end = `translateX(${-overflow}px)`;
+            drift = {
+                title: title!,
+                overflow,
+                anim:
+                    title && overflow > 0
+                        ? title.animate(
+                              [
+                                  { offset: 0, transform: "translateX(0)" },
+                                  { offset: rest, transform: "translateX(0)", easing: "ease-in-out" },
+                                  { offset: 1 - rest, transform: end },
+                                  { offset: 1, transform: end },
+                              ],
+                              { duration: total, iterations: Infinity, direction: "alternate" },
+                          )
+                        : null,
+            };
+        }, 500);
         // Chzzk's player answers a refused autoplay by muting itself, and its
         // volume listener saves that as player-volume-muted, which every
         // column and every later visit starts from. A mute from a frame the
@@ -522,8 +574,10 @@ const logger = getLogger(["split-view"]);
         .cb-split-btn:disabled { opacity: .4; cursor: default; }
         .cb-split-btn--primary { background: var(--cbs-accent); color: var(--cbs-accent-ink); }
         .cb-split-grid { flex: 1; min-height: 0; display: flex; gap: 8px; padding: 8px; overflow-x: auto; scroll-snap-type: x mandatory; }
-        .cb-split-col { flex: 1 1 0; min-width: min(100%, 320px); scroll-snap-align: start; display: flex; flex-direction: column; background: var(--cbs-panel); border: 1px solid var(--cbs-line); border-radius: 10px; overflow: hidden; }
-        .cb-split-head { flex: none; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 6px 0 8px; border-bottom: 1px solid var(--cbs-line); }
+        .cb-split-col { flex: 1 1 0; min-width: min(100%, 320px); scroll-snap-align: start; display: flex; flex-direction: column; background: var(--cbs-panel); border-radius: 10px; overflow: hidden; }
+        .cb-split-head { flex: none; display: flex; align-items: center; gap: 8px; height: ${HEAD_H}px; padding: 0 6px 0 8px; border-bottom: 1px solid var(--cbs-line); }
+        .cb-split-col { position: relative; }
+        .cb-split-col--float > .cb-split-head { position: absolute; z-index: 1; background: var(--cbs-panel); border-bottom: 0; }
         .cb-split-pos { flex: none; width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; font-size: 11px; font-weight: 800; background: var(--cbs-raised); color: var(--cbs-sub); }
         .cb-split-avatar { flex: none; width: 24px; height: 24px; border-radius: 50%; object-fit: cover; background: var(--cbs-raised); }
         .cb-split-name { flex: 0 1 auto; min-width: 0; font-size: 13px; font-weight: 700; color: inherit; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -604,7 +658,38 @@ const logger = getLogger(["split-view"]);
             document.documentElement.classList.add("cb-split-on");
             place();
             render();
+            floatHeads();
             logger.info`mounted ${cols}`;
+        }
+        // A wide column frame centres the picture with a header-high slot
+        // above it (the frame's main::before); the header leaves the column's
+        // flow and sits on that slot, as wide as the picture. Measured every
+        // frame, since the picture moves with any resize inside the frame.
+        let floatLoop = 0;
+        function floatHeads() {
+            cancelAnimationFrame(floatLoop);
+            if (!root) return;
+            for (const c of columns.values()) {
+                let box: DOMRect | null = null;
+                try {
+                    if (c.frame && c.body.clientWidth >= FRAME_WIDE) {
+                        box = c.frame.contentDocument?.querySelector("#layout-body main > :first-child > :first-child > :first-child")?.getBoundingClientRect() ?? null;
+                    }
+                } catch (error) {
+                    logger.error`header placement failed ${c.id} ${error}`;
+                }
+                const float = !!box?.width && box.top >= HEAD_H;
+                c.el.classList.toggle("cb-split-col--float", float);
+                const s = c.head.style;
+                if (!float || !box) {
+                    s.top = s.left = s.width = "";
+                    continue;
+                }
+                s.top = `${c.body.offsetTop + box.top - HEAD_H}px`;
+                s.left = `${c.body.offsetLeft + box.left}px`;
+                s.width = `${box.width}px`;
+            }
+            floatLoop = requestAnimationFrame(floatHeads);
         }
         function unmount() {
             for (const id of [...columns.keys()]) dispose(id);
@@ -696,7 +781,7 @@ const logger = getLogger(["split-view"]);
         function create(id: string) {
             const c = { id, el: el("section", "cb-split-col"), body: el("div", "cb-split-body"), frame: null, poll: 0 } as Column;
             c.el.dataset.id = id;
-            const head = el("div", "cb-split-head");
+            const head = (c.head = el("div", "cb-split-head"));
             c.pos = el("span", "cb-split-pos");
             c.avatar = el("img", "cb-split-avatar");
             c.avatar.alt = "";
