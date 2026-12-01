@@ -73,10 +73,13 @@ export const ambientParams = {
     minLum: null as number | null,
     // Ceiling on that luminance, 0..1, so no light reaches white.
     maxLum: 0.85,
-    // Time constant, in ms, of the shown light's easing toward the last draw on every display frame; 0 snaps.
-    smoothMs: 100,
+    // How long, in ms, the shown light takes to move in a straight line from where it is to each new
+    // draw; 0 snaps. One draw interval (1000 / 15) arrives just as the next draw lands, so the light
+    // flows without trailing the picture by more than that one interval.
+    smoothMs: 67,
     // Most eased paints per second. Each paint makes every backdrop-filter over the light blur again,
-    // and with a live picture the easing never settles, so uncapped it runs at the display's rate.
+    // and with a live picture a new draw lands before the last one is reached, so uncapped it runs at
+    // the display's rate.
     easeFps: 30,
 };
 
@@ -213,12 +216,15 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
     let canvas: HTMLCanvasElement | null = null;
     let ctx: CanvasRenderingContext2D | null = null;
     let image: ImageData | null = null;
-    // Draws land in target; every display frame eases shown toward it and
-    // paints view, so the light flows between the draws instead of stepping.
-    // Both hold premultiplied RGBA, so a cell fading in or out keeps its hue.
+    // Draws land in target; from that moment shown moves linearly from
+    // where it was (from) to target over smoothMs and paints view, so the
+    // light flows between the draws instead of stepping. All three hold
+    // premultiplied RGBA, so a cell fading in or out keeps its hue.
     let view: ImageData | null = null;
     let target: Float32Array | null = null;
     let shown: Float32Array | null = null;
+    let from: Float32Array | null = null;
+    let drawnAt = 0;
     let raf = 0;
     let lastPaint = 0;
     let blank = true;
@@ -227,27 +233,24 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         cancelAnimationFrame(raf);
         raf = 0;
         lastPaint = 0;
-        target = shown = null;
+        target = shown = from = null;
     }
     function ease(t: number) {
         raf = 0;
-        if (!ctx || !view || !target || !shown) return;
+        if (!ctx || !view || !target || !shown || !from) return;
         // Half a display frame of slack, so a 30 fps cap on a 60 Hz display paints every other frame.
         if (lastPaint && t - lastPaint < 1000 / Math.max(1, ambientParams.easeFps) - 4) {
             raf = requestAnimationFrame(ease);
             return;
         }
-        const tau = Math.max(0, ambientParams.smoothMs);
-        const k = tau > 0 ? 1 - Math.exp(-(lastPaint ? t - lastPaint : 0) / tau) : 1;
+        const span = Math.max(0, ambientParams.smoothMs);
+        // rAF's t is the frame's start, which can precede the draw that set drawnAt.
+        const k = span > 0 ? Math.min(1, Math.max(0, t - drawnAt) / span) : 1;
         lastPaint = t;
         const d = view.data;
-        let moving = false;
+        const moving = k < 1;
         for (let i = 0; i < d.length; i += 4) {
-            for (let c = 0; c < 4; c++) {
-                const v = shown[i + c]! + (target[i + c]! - shown[i + c]!) * k;
-                shown[i + c] = v;
-                if (Math.abs(target[i + c]! - v) > 0.5) moving = true;
-            }
+            for (let c = 0; c < 4; c++) shown[i + c] = from[i + c]! + (target[i + c]! - from[i + c]!) * k;
             const a = shown[i + 3]!;
             d[i] = a > 0 ? (shown[i]! * 255) / a : 0;
             d[i + 1] = a > 0 ? (shown[i + 1]! * 255) / a : 0;
@@ -497,6 +500,9 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         }
         // A new canvas starts at the draw itself; later draws are eased into.
         if (fresh) shown = target.slice();
+        from ??= new Float32Array(out.length);
+        from.set(shown!);
+        drawnAt = performance.now();
         if (!raf) raf = requestAnimationFrame(ease);
     }
 
