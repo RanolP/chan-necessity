@@ -632,8 +632,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
             background-color: color-mix(in srgb, var(--sem-color-background-neutral-base) 30%, transparent) !important;
         }
         /* The chat input sunk into the panel like the header's search box: the box Chzzk paints
-           (the row holding the textarea) drops its colour for the same 30% black glass. Chzzk's
-           focus ring (its :before) stays. Its placeholder one step whiter on the cool ladder
+           (the row holding the textarea) drops its colour for the same 30% black glass. Its placeholder one step whiter on the cool ladder
            (cool-base -> cool-strong); typed text stays cool-stronger. */
         html.cb-ambient-on #aside-chatting div:has(> textarea) {
             background-color: rgb(0 0 0 / 0.3) !important;
@@ -641,11 +640,14 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
             box-shadow: inset 0 2px 6px rgb(0 0 0 / 0.6), inset 0 -1px 0 rgb(255 255 255 / 0.06);
             /* The rim that makes the search box read as sunk is Chzzk's own 1px border on it
                (border-neutral-weak); the input gets the same, its padding 1px less so the box
-               keeps its 42px, and Chzzk's focus ring moves out by that 1px. */
+               keeps its 42px. */
             border: 1px solid var(--sem-color-border-neutral-weak);
             padding: 5px;
         }
-        html.cb-ambient-on #aside-chatting div:has(> textarea)::before { inset: -3px; }
+        /* Focused, it stays sunk and marks focus the way the search box does: Chzzk's 2px ring
+           (its :before) gives way to the rim turning border-brand-weak. */
+        html.cb-ambient-on #aside-chatting div:has(> textarea)::before { content: none; }
+        html.cb-ambient-on #aside-chatting div:has(> textarea:focus) { border-color: var(--sem-color-border-brand-weak); }
         html.cb-ambient-on #aside-chatting div:has(> textarea) > textarea::placeholder { color: var(--sem-color-content-neutral-cool-strong); }
         /* The channel row's buttons (팔로우, 구독, 구독 선물, 더보기) as stained glass: each keeps its own
            hue at 45%, with the header segments' frost and rim. Chzzk fills each variant from one of these
