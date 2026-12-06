@@ -36,6 +36,8 @@ const logger = getLogger(["settings"]);
         "partner-streamers": ["파트너 스트리머 숨기기", { heading: "파트너 스트리머" }],
         "service-shortcuts": ["서비스 바로가기 숨기기", { heading: "서비스 바로가기" }],
         "cheesefarm-ad": ["치즈팜 광고 숨기기", { css: '#sidebar li:has(> a[href="/cheezefarm"])' }],
+        // The N-CONNECT banner in the sidebar's top menu, linking out to Nexon.
+        "nconnect-ad": ["N-CONNECT 광고 숨기기", { css: '#sidebar li:has(> div > a[href^="https://ncon.nexon.com"])' }],
         // The header's topic tabs (게임, e스포츠, 스포츠, 엔터+).
         "genre-explore": ["내비게이션 바 장르 탐색 숨기기", { css: '#header nav[aria-label="주제 탭"]' }],
     } as const satisfies Record<string, readonly [string, { aria: string } | { heading: string } | { css: string }]>;
@@ -207,7 +209,7 @@ const logger = getLogger(["settings"]);
                 logger.info("hide {key} {on}", { key, on: hide[key] });
                 return hide[key];
             });
-        for (const key of hideKeys) if (key !== "cheesefarm-ad" && key !== "genre-explore") hideRow(key);
+        for (const key of hideKeys) if (key !== "cheesefarm-ad" && key !== "nconnect-ad" && key !== "genre-explore") hideRow(key);
         for (const key of expandKeys)
             addRow(EXPAND[key], expand[key], () => {
                 expand[key] = !expand[key];
@@ -218,6 +220,7 @@ const logger = getLogger(["settings"]);
                 return expand[key];
             });
         hideRow("cheesefarm-ad");
+        hideRow("nconnect-ad");
         hideRow("genre-explore");
         root.append(badge, panel);
 
