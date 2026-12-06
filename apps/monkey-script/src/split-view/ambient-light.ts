@@ -41,6 +41,12 @@ declare global {
     }
 }
 
+// The light as it shows over a viewport rect: the eased canvas's cells under
+// it, averaged with their alpha and composited over the page's ground, in
+// sRGB 0..255. Null while there is no light. The split view colours each
+// column's title tags from it (tag-color.ts).
+export let lightAt: (rect: { left: number; top: number; right: number; bottom: number }) => [number, number, number] | null = () => null;
+
 // The numbers the design leaves open, read on every draw so a change shows
 // on the next beat. The playground exposes this object as window.ambient.
 export const ambientParams = {
@@ -198,6 +204,24 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
     let drawnAt = 0;
     let blank = true;
     const sources = new Map<HTMLIFrameElement, Source>();
+    let lastBack = [20, 21, 23];
+    lightAt = (rect) => {
+        if (!canvas || !shown || blank) return null;
+        const w = canvas.width;
+        const h = canvas.height;
+        const x0 = Math.max(0, Math.floor((rect.left / innerWidth) * w));
+        const x1 = Math.min(w - 1, Math.floor((rect.right / innerWidth) * w));
+        const y0 = Math.max(0, Math.floor((rect.top / innerHeight) * h));
+        const y1 = Math.min(h - 1, Math.floor((rect.bottom / innerHeight) * h));
+        if (x1 < x0 || y1 < y0) return null;
+        const sum = [0, 0, 0, 0];
+        for (let y = y0; y <= y1; y++)
+            for (let x = x0; x <= x1; x++) for (let c = 0; c < 4; c++) sum[c]! += shown[(y * w + x) * 4 + c]!;
+        const n = (x1 - x0 + 1) * (y1 - y0 + 1);
+        // shown is premultiplied: rgb already carries alpha/255, so the ground fills what alpha leaves.
+        const al = sum[3]! / n / 255;
+        return [0, 1, 2].map((c) => sum[c]! / n + (1 - al) * lastBack[c]!) as [number, number, number];
+    };
     // The eased light is painted when a column's picture shows a new frame
     // (the first playing column's video, the clock), so the light changes
     // in step with the picture: 30 paints a second for a 30 fps stream, not
@@ -368,6 +392,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         const gn = ground.match(/[\d.]+/g)?.map(Number) ?? [];
         const gu = ground.startsWith("color(") ? 255 : 1;
         const back = gn.length >= 3 && (gn[3] ?? 1) >= 1 ? [gn[0]! * gu, gn[1]! * gu, gn[2]! * gu] : [20, 21, 23];
+        lastBack = back;
         const toLin = new Float64Array(256);
         for (let i = 0; i < 256; i++) toLin[i] = i <= 10.31475 ? i / 255 / 12.92 : ((i / 255 + 0.055) / 1.055) ** 2.4;
         // Relative luminance of light (r, g, b) at alpha al composited over the ground, in 8-bit sRGB as drawn.

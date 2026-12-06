@@ -1,5 +1,7 @@
 import { getLogger } from "../shared/logtape.ts";
 import { cbSplit } from "../shared/split-context.ts";
+import { lightAt } from "./ambient-light.ts";
+import { TAG_SHEEN, tagColors } from "./tag-color.ts";
 
 type Pos = "L" | "C" | "R";
 interface MenuAction {
@@ -72,7 +74,6 @@ interface Column {
     live: HTMLSpanElement;
     stt: HTMLSpanElement;
     close: HTMLButtonElement;
-    chips: HTMLDivElement[];
 }
 interface OpenMenu {
     el: HTMLDivElement;
@@ -167,13 +168,11 @@ const logger = getLogger(["split-view"]);
                 overflow: visible !important; -webkit-line-clamp: none !important;
                 text-shadow: 0 0 8px rgb(0 0 0 / 0.8), 0 1px 2px rgb(0 0 0 / 0.6) !important;
             }
-            /* The title block's tags: the host draws each chip over its tag (drawChips), since a blend mode cannot
-               reach the ambient light behind this frame. The tag itself keeps its box, link and a 25% black fill,
-               which the host's text then divides into. */
+            /* The title block's tags: the host colours each from the ambient light behind it (paintTags); until
+               then, and with no light, a 25% black fill. */
             #layout-body main > :first-child > [class*="_details_"] [class*="_information_"] [class*="_item_"] {
                 border-color: transparent !important; background: rgb(0 0 0 / 0.25) !important; font-weight: 500 !important;
             }
-            #layout-body main > :first-child > [class*="_details_"] [class*="_information_"] [class*="_item_"][data-cb-knock] { color: transparent !important; }
             @media (prefers-reduced-motion: reduce) {
                 #layout-body main > :first-child > [class*="_details_"] h2[class*="_title_"] {
                     max-width: 100% !important; overflow: hidden !important; text-overflow: ellipsis;
@@ -312,36 +311,6 @@ const logger = getLogger(["split-view"]);
             for (const button of row.querySelectorAll("button")) button.toggleAttribute("data-cb-pressed", on.has(button));
         };
         setInterval(markPressed, 500);
-        // The host draws each tag as one layer shaped like the tag's text.
-        // The shape is an SVG mask built here, where the tag's
-        // box and text are measured, and handed over as data-cb-chip.
-        // textLength pins the glyphs to the measured width,
-        // since a data-URL SVG cannot load Chzzk's web font and falls back to
-        // a system one; the fallback fonts stop at bold, so a stroke thickens them.
-        const knockTags = () => {
-            for (const item of document.querySelectorAll<HTMLElement>('#layout-body main > :first-child > [class*="_details_"] [class*="_information_"] [class*="_item_"]')) {
-                const box = item.getBoundingClientRect();
-                const text = item.textContent?.trim() ?? "";
-                const key = `${text}|${box.width}|${box.height}`;
-                if (!text || !box.width || item.dataset.cbKnock === key) continue;
-                const range = document.createRange();
-                range.selectNodeContents(item);
-                const glyphs = range.getBoundingClientRect();
-                const style = getComputedStyle(item);
-                const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
-                const glyph = (fill: string) => `<text x="${glyphs.left - box.left}" y="${glyphs.top - box.top + glyphs.height / 2 + 1}" dominant-baseline="central"`
-                    + ` textLength="${glyphs.width}" lengthAdjust="spacingAndGlyphs" fill="${fill}" stroke="${fill}" stroke-width="0" stroke-linejoin="round"`
-                    + ` font-family="${esc(style.fontFamily)}" font-size="${style.fontSize}" font-weight="${style.fontWeight}">${esc(text)}</text>`;
-                const open = `<svg xmlns="http://www.w3.org/2000/svg" width="${box.width}" height="${box.height}">`;
-                const url = (svg: string) => `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
-                item.dataset.cbChip = url(`${open}${glyph("#fff")}</svg>`);
-                // The tag's box with its text cut out, for the background layers.
-                item.dataset.cbChipBg = url(`${open}<mask id="m"><rect width="100%" height="100%" fill="#fff"/>${glyph("#000")}</mask>`
-                    + `<rect width="100%" height="100%" fill="#fff" mask="url(#m)"/></svg>`);
-                item.dataset.cbKnock = key;
-            }
-        };
-        setInterval(knockTags, 500);
         // Chzzk's player answers a refused autoplay by muting itself, and its
         // volume listener saves that as player-volume-muted, which every
         // column and every later visit starts from. A mute from a frame the
@@ -679,23 +648,6 @@ const logger = getLogger(["split-view"]);
         .cb-split-icon { appearance: none; border: 0; background: none; color: var(--cbs-sub); width: 28px; height: 28px; border-radius: 6px; cursor: pointer; display: grid; place-items: center; font-size: 16px; line-height: 1; }
         .cb-split-icon:hover { background: var(--cbs-raised); color: var(--cbs-text); }
         .cb-split-body { flex: 1; min-height: 0; position: relative; }
-        /* A frame tag's chip (drawChips): its text, as gray divided into the light behind it
-           (color-dodge, CSS's nearest to divide). */
-        /* They sit on body, outside the root: a fixed element always isolates its blending, so inside the root
-           the plate would see only the root's transparent backdrop and never the ambient light. Above the root
-           (50), under the menus. */
-        .cb-split-chip {
-            position: fixed; z-index: 51; pointer-events: none; -webkit-mask-size: 100% 100%; mask-size: 100% 100%;
-            background: #c0c0c0; mix-blend-mode: color-dodge;
-        }
-        /* The chip's background, around its text: divided twice as hard as the text (8x), then inverted by the
-           layer above it. At the text's 4x a dim spot of light divided to mid gray and inverted to mid gray, as
-           dim as the text: one tag measured 3.0:1 between text and background, at 8x 6.4:1. The inversion
-           stops at 85% so the chip is not a solid black; the dimmest tag still measured 5.0:1. */
-        .cb-split-chip.cb-split-chip-bg { background: #e0e0e0; }
-        .cb-split-chip.cb-split-chip-invert { background: #fff; mix-blend-mode: difference; opacity: 0.85; }
-        /* Then partly desaturated: gray's saturation, at this opacity's share. */
-        .cb-split-chip.cb-split-chip-gray { background: #808080; mix-blend-mode: saturation; opacity: 0.4; }
         .cb-split-body > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
         .cb-split-off { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; color: var(--cbs-sub); font-size: 13px; }
         .cb-split-off img { width: 72px; height: 72px; border-radius: 50%; object-fit: cover; filter: grayscale(1); opacity: .7; }
@@ -795,56 +747,38 @@ const logger = getLogger(["split-view"]);
                 s.left = `${c.body.offsetLeft + box.left}px`;
                 s.width = `${box.width}px`;
             }
-            for (const c of columns.values()) drawChips(c);
+            for (const c of columns.values()) paintTags(c);
             floatLoop = requestAnimationFrame(floatHeads);
         }
-        // The frame's tags carry their masks (knockTags); a blend mode inside
-        // the frame cannot reach the ambient light behind it, so each chip is
-        // drawn here, over the tag, as one layer of its text.
-        function drawChips(c: Column) {
+        // Each frame tag takes its colours from the ambient light behind it
+        // (tag-color.ts), written into the tag only when they change.
+        function paintTags(c: Column) {
             let items: HTMLElement[] = [];
             try {
-                items = [...(c.frame?.contentDocument?.querySelectorAll<HTMLElement>("[data-cb-knock]") ?? [])];
+                items = [...(c.frame?.contentDocument?.querySelectorAll<HTMLElement>('#layout-body main > :first-child > [class*="_details_"] [class*="_information_"] [class*="_item_"]') ?? [])];
             } catch (error) {
-                logger.error`chip read failed ${c.id} ${error}`;
-            }
-            // Four layers per tag, in paint order: the text divided, the
-            // background divided, inverted, desaturated. The masks do not
-            // overlap, yet with the text layer on top Chrome painted the
-            // text's insides white, so it goes first.
-            const LAYERS = ["cb-split-chip", "cb-split-chip cb-split-chip-bg", "cb-split-chip cb-split-chip-invert", "cb-split-chip cb-split-chip-gray"];
-            while (c.chips.length < LAYERS.length * items.length) {
-                const kind = c.chips.length % LAYERS.length;
-                const chip = el("div", LAYERS[kind]!);
-                if (kind > 0) chip.dataset.bg = "";
-                document.body.append(chip);
-                c.chips.push(chip);
+                logger.error`tag read failed ${c.id} ${error}`;
             }
             const frame = c.frame?.getBoundingClientRect();
-            const col = c.el.getBoundingClientRect();
-            for (const [n, chip] of c.chips.entries()) {
-                const item = items[Math.floor(n / LAYERS.length)];
-                const s = chip.style;
-                const box = item?.getBoundingClientRect();
-                const left = (frame?.left ?? 0) + (box?.left ?? 0);
-                const top = (frame?.top ?? 0) + (box?.top ?? 0);
-                // A column scrolled out of the grid clips its tags; the chips, outside it, hide instead.
-                if (!item || !box || left < col.left || left + box.width > col.right || top < col.top || top + box.height > col.bottom) {
-                    s.display = "none";
+            for (const item of items) {
+                const box = item.getBoundingClientRect();
+                const dx = frame?.left ?? 0;
+                const dy = frame?.top ?? 0;
+                const light = lightAt({ left: dx + box.left, top: dy + box.top, right: dx + box.right, bottom: dy + box.bottom });
+                const s = item.style;
+                if (!light) {
+                    if (item.dataset.cbTag) for (const p of ["color", "background", "box-shadow"]) s.removeProperty(p);
+                    delete item.dataset.cbTag;
                     continue;
                 }
-                const mask = (chip.dataset.bg === undefined ? item.dataset.cbChip : item.dataset.cbChipBg) ?? "";
-                s.display = "";
-                s.left = `${left}px`;
-                s.top = `${top}px`;
-                s.width = `${box.width}px`;
-                s.height = `${box.height}px`;
-                s.borderRadius = getComputedStyle(item).borderTopLeftRadius;
-                if (chip.dataset.mask !== mask) {
-                    chip.dataset.mask = mask;
-                    s.setProperty("-webkit-mask-image", mask);
-                    s.setProperty("mask-image", mask);
-                }
+                const t = tagColors(light);
+                const key = `${t.text}|${t.tint}|${t.alpha.toFixed(2)}`;
+                if (item.dataset.cbTag === key) continue;
+                item.dataset.cbTag = key;
+                s.setProperty("color", `rgb(${t.text.join(" ")})`, "important");
+                // Glass: the tint, a white sheen fading out down the top half, a lit top rim, a faint edge, a soft drop.
+                s.setProperty("background", `linear-gradient(rgb(255 255 255 / ${TAG_SHEEN}), transparent 55%), rgb(${t.tint.join(" ")} / ${t.alpha.toFixed(2)})`, "important");
+                s.setProperty("box-shadow", "inset 0 1px 0 rgb(255 255 255 / 0.22), inset 0 0 0 1px rgb(255 255 255 / 0.07), 0 1px 3px rgb(0 0 0 / 0.18)", "important");
             }
         }
         function unmount() {
@@ -961,7 +895,7 @@ const logger = getLogger(["split-view"]);
             }
         }
         function create(id: string) {
-            const c = { id, el: el("section", "cb-split-col"), body: el("div", "cb-split-body"), frame: null, poll: 0, chips: [] as HTMLDivElement[] } as Column;
+            const c = { id, el: el("section", "cb-split-col"), body: el("div", "cb-split-body"), frame: null, poll: 0 } as Column;
             c.el.dataset.id = id;
             const head = (c.head = el("div", "cb-split-head"));
             c.pos = el("span", "cb-split-pos");
@@ -1053,7 +987,6 @@ const logger = getLogger(["split-view"]);
                 c.frame.src = "about:blank";
                 c.frame = null;
             }
-            for (const chip of c.chips) chip.remove();
             c.el.remove();
         }
         function gesture(fromCol: string | null) {
