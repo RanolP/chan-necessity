@@ -24,6 +24,18 @@ jobs:
       # natively and installs both node and pnpm from it.
       - uses: jdx/mise-action@v5
       - run: pnpm install --frozen-lockfile
+      # The deployed script's version is package.json's patch-bumped, with the
+      # commit as a prerelease (0.7.3 -> 0.7.4-<short sha>), so every build
+      # reads newer than the release it follows.
+      - name: Stamp the userscript version
+        working-directory: apps/monkey-script
+        run: |
+          base=$(jq -r .version package.json)
+          IFS=. read -r major minor patch <<< "$base"
+          version="$major.$minor.$((patch + 1))-$(git rev-parse --short HEAD)"
+          jq --arg v "$version" '.version = $v' package.json > package.json.tmp
+          mv package.json.tmp package.json
+          echo "userscript version: $base -> $version"
       # Builds apps/monkey-script, then apps/website (which copies the
       # built chan-necessity.user.js into the site root).
       - run: pnpm build
