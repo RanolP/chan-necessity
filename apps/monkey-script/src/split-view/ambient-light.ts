@@ -656,6 +656,21 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         html.cb-ambient-on #aside-chatting > * > [class*="_fixed_"] {
             background-color: color-mix(in srgb, var(--sem-color-background-neutral-base) 30%, transparent) !important;
         }
+        /* The cards over the list as raised glass with the header segments' frost, rim and drop: the
+           pinned notice (공지), the party donation (파티 후원 진행 중) and the list's own notices
+           (파티 후원이 시작되었습니다). Each keeps its surface colour at 45%; the party card's
+           header and body, painted in two steps of it, go clear onto the one glass, its divider a faint rim. */
+        html.cb-ambient-on #aside-chatting [class*="_fixed_"] > [class*="_container_"] > [class*="_wrapper_"],
+        html.cb-ambient-on #aside-chatting [class*="_fixed_"] > [class*="_container_"]:has(> button),
+        html.cb-ambient-on #aside-chatting [class*="_item_"] > [class*="_container_"] > [class*="_inner_"] {
+            background-color: color-mix(in srgb, var(--sem-color-surface-neutral-weaker) 45%, transparent) !important;
+            backdrop-filter: blur(16px) saturate(140%);
+            box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.28), inset 0 -1px 0 rgb(0 0 0 / 0.25), inset 0 0 0 1px rgb(255 255 255 / 0.16), 0 4px 16px rgb(0 0 0 / 0.35) !important;
+        }
+        html.cb-ambient-on #aside-chatting [class*="_fixed_"] > [class*="_container_"]:has(> button) { overflow: hidden; }
+        html.cb-ambient-on #aside-chatting [class*="_fixed_"] > [class*="_container_"]:has(> button) > :is(button, [class*="_wrapper_"]) {
+            background-color: transparent !important; border-top-color: rgb(255 255 255 / 0.1) !important;
+        }
         /* The chat input sunk into the panel like the header's search box: the box Chzzk paints
            (the row holding the textarea) drops its colour for the same 30% black glass. Its placeholder one step whiter on the cool ladder
            (cool-base -> cool-strong); typed text stays cool-stronger. */
