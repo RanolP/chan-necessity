@@ -154,32 +154,6 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
            weaker than Chzzk's focused-box rule, which turns the icon #fff while typing. */
         html.cb-ambient-on #search-input::placeholder { color: var(--sem-color-content-neutral-cool-base); }
         :where(html.cb-ambient-on) [id="search-input"] + button { color: var(--sem-color-content-neutral-warm-strong); }
-        /* 팔로잉 채널: the list sunk into the sidebar as the search box's glass (its fill, blur,
-           inset shadows, Chzzk's 1px rim and radius), each channel raised back out of it with the
-           header segments' rim. The well grows outward by its rim and 4px of padding through
-           negative margins, so every row keeps its place and size. A row's inside comes back to
-           the sidebar's own level with 5% white over the well's 30% black (at the sidebar's
-           level, ~35-42 of 255, the two cancel); a backdrop-filter on the row cannot do it, as
-           the well's own backdrop-filter makes it the row's backdrop root and the light behind
-           is out of reach. Chzzk's hover is a background colour, which the row's fill replaces,
-           so it comes back as an overlay on top. */
-        html.cb-ambient-on #sidebar nav[aria-label="팔로우"] > ul {
-            margin: -2px -5px -5px;
-            padding: 4px;
-            border: 1px solid var(--sem-color-border-neutral-weak);
-            border-radius: 19px;
-            background-color: rgb(0 0 0 / 0.3);
-            backdrop-filter: blur(12px);
-            box-shadow: inset 0 2px 6px rgb(0 0 0 / 0.6), inset 0 -1px 0 rgb(255 255 255 / 0.06);
-        }
-        html.cb-ambient-on #sidebar nav[aria-label="팔로우"] > ul > li > * {
-            border-radius: 8px;
-            background-color: rgb(255 255 255 / 0.05);
-            box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.28), inset 0 -1px 0 rgb(0 0 0 / 0.25), inset 0 0 0 1px rgb(255 255 255 / 0.16), 0 4px 16px rgb(0 0 0 / 0.35);
-        }
-        html.cb-ambient-on #sidebar nav[aria-label="팔로우"] > ul > li > :is(:hover, :active, :focus-visible) {
-            background-image: linear-gradient(var(--sem-color-surface-interaction-lighten-hovered), var(--sem-color-surface-interaction-lighten-hovered));
-        }
     `;
     type Source = {
         // The picture's rect in viewport coordinates, kept from the last
