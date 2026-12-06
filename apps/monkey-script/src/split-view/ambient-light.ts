@@ -198,7 +198,8 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         edges: Uint8ClampedArray;
         // Every canvas cell's share of this source's light, from geometry alone.
         geo: Geo | null;
-        mid: CanvasRenderingContext2D;
+        // The halving steps between the frame and the copy, largest first (see sample).
+        mids: CanvasRenderingContext2D[];
         sample: CanvasRenderingContext2D;
         tainted: boolean;
     };
@@ -295,24 +296,38 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         document.head.append(style);
     }
     function newSource(): Source {
-        const mid = document.createElement("canvas").getContext("2d")!;
         const sample = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
-        return { left: 0, top: 0, right: 0, bottom: 0, level: 0, px: null, pw: 0, ph: 0, edges: new Uint8ClampedArray(0), geo: null, mid, sample, tainted: false };
+        return { left: 0, top: 0, right: 0, bottom: 0, level: 0, px: null, pw: 0, ph: 0, edges: new Uint8ClampedArray(0), geo: null, mids: [], sample, tainted: false };
     }
-    // Reads a downscaled copy of the frame for the colours. The frame
-    // shrinks first on an accelerated canvas, 4x the copy's size, since a
-    // full-size frame drawn straight into the readable canvas cost Chrome
-    // ~5 ms per column. A cross-origin picture taints the copy and cannot
-    // be read; that source then gives no light.
+    // Reads a downscaled copy of the frame for the colours. The frame shrinks
+    // by halves on accelerated canvases until it is within 2x of the copy,
+    // then lands in the readable copy, since a full-size frame drawn straight
+    // into the readable canvas cost Chrome ~5 ms per column. Halving keeps
+    // every pixel in the average: one big shrink point-samples (Firefox
+    // ignores imageSmoothingQuality), and a 3px white bar in a 1920px frame
+    // was missed at 18 of 20 positions and at the other two filled its cell
+    // at half white, 8x its area's share. A cross-origin picture taints the
+    // copy and cannot be read; that source then gives no light.
     function sample(s: Source, video: HTMLVideoElement) {
         const w = Math.max(1, Math.round(ambientParams.sampleWidth));
         const h = Math.max(1, Math.round(ambientParams.sampleHeight));
         const c = s.sample.canvas;
-        const m = s.mid.canvas;
         if (c.width !== w || c.height !== h) Object.assign(c, { width: w, height: h });
-        if (m.width !== w * 4 || m.height !== h * 4) Object.assign(m, { width: w * 4, height: h * 4 });
-        s.mid.drawImage(video, 0, 0, m.width, m.height);
-        s.sample.drawImage(m, 0, 0, w, h);
+        let from: CanvasImageSource = video;
+        let fw = video.videoWidth || w;
+        let fh = video.videoHeight || h;
+        let step = 0;
+        while (fw > 2 * w || fh > 2 * h) {
+            fw = Math.max(w, Math.ceil(fw / 2));
+            fh = Math.max(h, Math.ceil(fh / 2));
+            const m = (s.mids[step] ??= document.createElement("canvas").getContext("2d")!);
+            if (m.canvas.width !== fw || m.canvas.height !== fh) Object.assign(m.canvas, { width: fw, height: fh });
+            m.drawImage(from, 0, 0, fw, fh);
+            from = m.canvas;
+            step++;
+        }
+        s.mids.length = step;
+        s.sample.drawImage(from, 0, 0, w, h);
         let data: Uint8ClampedArray;
         try {
             data = s.sample.getImageData(0, 0, w, h).data;
