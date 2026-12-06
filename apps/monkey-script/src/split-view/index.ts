@@ -335,6 +335,9 @@ const logger = getLogger(["split-view"]);
                 const open = `<svg xmlns="http://www.w3.org/2000/svg" width="${box.width}" height="${box.height}">`;
                 const url = (svg: string) => `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
                 item.dataset.cbChip = url(`${open}${glyph("#fff")}</svg>`);
+                // The tag's box with its text cut out, for the background layers.
+                item.dataset.cbChipBg = url(`${open}<mask id="m"><rect width="100%" height="100%" fill="#fff"/>${glyph("#000")}</mask>`
+                    + `<rect width="100%" height="100%" fill="#fff" mask="url(#m)"/></svg>`);
                 item.dataset.cbKnock = key;
             }
         };
@@ -685,6 +688,14 @@ const logger = getLogger(["split-view"]);
             position: fixed; z-index: 51; pointer-events: none; -webkit-mask-size: 100% 100%; mask-size: 100% 100%;
             background: #c0c0c0; mix-blend-mode: color-dodge;
         }
+        /* The chip's background, around its text: divided twice as hard as the text (8x), then inverted by the
+           layer above it. At the text's 4x a dim spot of light divided to mid gray and inverted to mid gray, as
+           dim as the text: one tag measured 3.0:1 between text and background, at 8x 6.4:1. The inversion
+           stops at 85% so the chip is not a solid black; the dimmest tag still measured 5.0:1. */
+        .cb-split-chip.cb-split-chip-bg { background: #e0e0e0; }
+        .cb-split-chip.cb-split-chip-invert { background: #fff; mix-blend-mode: difference; opacity: 0.85; }
+        /* Then partly desaturated: gray's saturation, at this opacity's share. */
+        .cb-split-chip.cb-split-chip-gray { background: #808080; mix-blend-mode: saturation; opacity: 0.4; }
         .cb-split-body > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: block; }
         .cb-split-off { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 16px; text-align: center; color: var(--cbs-sub); font-size: 13px; }
         .cb-split-off img { width: 72px; height: 72px; border-radius: 50%; object-fit: cover; filter: grayscale(1); opacity: .7; }
@@ -797,15 +808,22 @@ const logger = getLogger(["split-view"]);
             } catch (error) {
                 logger.error`chip read failed ${c.id} ${error}`;
             }
-            while (c.chips.length < items.length) {
-                const chip = el("div", "cb-split-chip");
+            // Four layers per tag, in paint order: the text divided, the
+            // background divided, inverted, desaturated. The masks do not
+            // overlap, yet with the text layer on top Chrome painted the
+            // text's insides white, so it goes first.
+            const LAYERS = ["cb-split-chip", "cb-split-chip cb-split-chip-bg", "cb-split-chip cb-split-chip-invert", "cb-split-chip cb-split-chip-gray"];
+            while (c.chips.length < LAYERS.length * items.length) {
+                const kind = c.chips.length % LAYERS.length;
+                const chip = el("div", LAYERS[kind]!);
+                if (kind > 0) chip.dataset.bg = "";
                 document.body.append(chip);
                 c.chips.push(chip);
             }
             const frame = c.frame?.getBoundingClientRect();
             const col = c.el.getBoundingClientRect();
             for (const [n, chip] of c.chips.entries()) {
-                const item = items[n];
+                const item = items[Math.floor(n / LAYERS.length)];
                 const s = chip.style;
                 const box = item?.getBoundingClientRect();
                 const left = (frame?.left ?? 0) + (box?.left ?? 0);
@@ -815,7 +833,7 @@ const logger = getLogger(["split-view"]);
                     s.display = "none";
                     continue;
                 }
-                const mask = item.dataset.cbChip ?? "";
+                const mask = (chip.dataset.bg === undefined ? item.dataset.cbChip : item.dataset.cbChipBg) ?? "";
                 s.display = "";
                 s.left = `${left}px`;
                 s.top = `${top}px`;
