@@ -113,3 +113,21 @@ export function tagColors(light: Rgb): TagColors {
     }
     throw new Error("unreachable");
 }
+
+// ---- sidebar text on the light (ambient-light.ts paintSide) ----
+// Pure black or pure white, whichever contrasts more with the light, and
+// the other one as the glow that lifts the text off the light without a
+// box. A glow in the light's hue (the tag tint's formula) looked the same
+// on green and pink stand-in light, so the glow stays neutral.
+export interface SideColors {
+    text: Rgb;
+    glow: Rgb;
+    contrast: number;
+}
+const BLACK: Rgb = [0, 0, 0];
+const WHITE: Rgb = [255, 255, 255];
+export function sideColors(light: Rgb): SideColors {
+    const dark = contrast(BLACK, light) >= contrast(WHITE, light);
+    const text = dark ? BLACK : WHITE;
+    return { text, glow: dark ? WHITE : BLACK, contrast: contrast(text, light) };
+}

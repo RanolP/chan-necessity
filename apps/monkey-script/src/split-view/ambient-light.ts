@@ -2,6 +2,7 @@ import { cbSplit } from "../shared/split-context.ts";
 import { getLogger } from "../shared/logtape.ts";
 import { videoRect } from "../shared/video-rect.ts";
 import { buildGeo, fillCum, type Geo, type GeoModel } from "./ambient-geo.ts";
+import { sideColors } from "./tag-color.ts";
 
 const logger = getLogger(["split-view", "ambient-light"]);
 
@@ -261,6 +262,71 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         unschedule();
         target = shown = from = null;
     }
+    // The sidebar's text sits on the light with no panel of its own. Each
+    // text element turns black or white by the light under it, with a glow
+    // of the other one round the glyphs instead of a box (tag-color.ts
+    // sideColors), so the light shows right up to the letters. The glow
+    // thickens as the bare text's contrast falls: SIDE_GLOW_MIN opacity at
+    // SIDE_EASY contrast or more, full at SIDE_HARD or less. Elements on their own
+    // opaque or image background (badges, avatars) keep Chzzk's colours.
+    // The element list is rescanned at most every SIDE_SCAN_MS.
+    const SIDE_SCAN_MS = 1000;
+    const SIDE_GLOW_MIN = 0.6;
+    const SIDE_EASY = 7;
+    const SIDE_HARD = 4.5;
+    let sideItems: HTMLElement[] = [];
+    let sideScanned = -Infinity;
+    function scanSide(now: number) {
+        if (now - sideScanned < SIDE_SCAN_MS) return;
+        sideScanned = now;
+        const kept = new Set<HTMLElement>();
+        for (const n of document.querySelectorAll<HTMLElement>("#sidebar *")) {
+            if (![...n.childNodes].some((t) => t.nodeType === Node.TEXT_NODE && t.textContent?.trim())) continue;
+            let own = false;
+            for (let p: HTMLElement | null = n; p && p.id !== "sidebar"; p = p.parentElement) {
+                const cs = getComputedStyle(p);
+                const a = cs.backgroundColor.match(/[0-9.]+/g);
+                if (cs.backgroundImage !== "none" || (a && Number(a[3] ?? 1) > 0.5)) {
+                    own = true;
+                    break;
+                }
+            }
+            if (!own) kept.add(n);
+        }
+        for (const n of sideItems) if (!kept.has(n)) unpaintSide(n);
+        sideItems = [...kept];
+    }
+    function unpaintSide(n: HTMLElement) {
+        if (!n.dataset.cbSide) return;
+        n.style.removeProperty("color");
+        n.style.removeProperty("text-shadow");
+        delete n.dataset.cbSide;
+    }
+    function clearSide() {
+        for (const n of sideItems) unpaintSide(n);
+        sideItems = [];
+        sideScanned = -Infinity;
+    }
+    function paintSide(now: number) {
+        scanSide(now);
+        for (const n of sideItems) {
+            const b = n.getBoundingClientRect();
+            const light = b.width && b.height ? lightAt(b) : null;
+            if (!light) {
+                unpaintSide(n);
+                continue;
+            }
+            const t = sideColors(light);
+            const hard = Math.min(1, Math.max(0, (SIDE_EASY - t.contrast) / (SIDE_EASY - SIDE_HARD)));
+            const a = (SIDE_GLOW_MIN + (1 - SIDE_GLOW_MIN) * hard).toFixed(2);
+            const key = `${t.text}|${t.glow}|${a}`;
+            if (n.dataset.cbSide === key) continue;
+            n.dataset.cbSide = key;
+            const g = `rgb(${t.glow.join(" ")} / ${a})`;
+            n.style.setProperty("color", `rgb(${t.text.join(" ")})`, "important");
+            n.style.setProperty("text-shadow", `0 0 1px ${g}, 0 0 4px ${g}, 0 0 10px ${g}`, "important");
+        }
+    }
     function ease(t: number) {
         if (!ctx || !view || !target || !shown || !from) return;
         const span = Math.max(0, ambientParams.smoothMs);
@@ -276,6 +342,11 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
             d[i + 3] = a;
         }
         ctx.putImageData(view, 0, 0);
+        try {
+            paintSide(t);
+        } catch (error) {
+            logger.error`sidebar paint failed ${error}`;
+        }
         if (moving) schedule();
     }
     function drop() {
@@ -283,6 +354,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
         canvas = ctx = image = view = null;
         resetEase();
         blank = true;
+        clearSide();
         sources.clear();
         document.documentElement.classList.remove("cb-ambient-on");
     }
@@ -601,6 +673,7 @@ const playing = (video: HTMLVideoElement) => !video.paused && !video.ended && vi
                     resetEase();
                     ctx!.clearRect(0, 0, canvas.width, canvas.height);
                     blank = true;
+                    clearSide();
                 }
             }
         } catch (error) {
