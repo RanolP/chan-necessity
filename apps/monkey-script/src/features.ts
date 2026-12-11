@@ -10,6 +10,7 @@ import "./bookmarks/index.ts";
 import "./shared/audio.ts";
 import "./sound-panning/index.ts";
 import "./captions/index.ts";
+import "./live-caught/index.ts";
 import "./split-view/index.ts";
 import "./split-view/ambient-light.ts";
 import "./settings/index.ts";

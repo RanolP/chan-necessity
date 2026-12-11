@@ -19,6 +19,7 @@ interface GMXhrDetails<T> {
     onload?: (r: GMXhrResponse<T>) => void;
     onerror?: (r: GMXhrResponse<T>) => void;
     ontimeout?: (r: GMXhrResponse<T>) => void;
+    onprogress?: (r: { loaded: number; total: number }) => void;
 }
 declare function GM_getValue<T>(key: string, defaultValue: T): T;
 declare function GM_getValue(key: string): unknown;

@@ -1,5 +1,6 @@
 import { cbSplit } from "../shared/split-context.ts";
 import { getLogger } from "../shared/logtape.ts";
+import { isEnabled as songDetectionOn, setEnabled as setSongDetection } from "../live-caught/setting.ts";
 
 const logger = getLogger(["settings"]);
 
@@ -219,6 +220,12 @@ const logger = getLogger(["settings"]);
                 logger.info("expand {key} {on}", { key, on: expand[key] });
                 return expand[key];
             });
+        // 곡 자동 인식 (실험): off by default; downloads ~70 MB and runs CPU inference.
+        addRow("곡 자동 인식 (실험, 약 70MB 다운로드)", songDetectionOn(), () => {
+            setSongDetection(!songDetectionOn());
+            logger.info("song detection {on}", { on: songDetectionOn() });
+            return songDetectionOn();
+        });
         hideRow("cheesefarm-ad");
         hideRow("nconnect-ad");
         hideRow("genre-explore");
