@@ -1,5 +1,5 @@
 // Song detection ("곡 자동 인식"): which song the streamer is singing, live
-// and on VODs, with live-caught v0.6.0 running on the CPU in a worker. Off
+// and on VODs, with live-caught v0.7.0 running on the CPU in a worker. Off
 // by default (settings panel). Only observes: it reads the audio the page
 // already plays or the public HLS the player itself fetches, and never posts.
 //

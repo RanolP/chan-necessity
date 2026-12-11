@@ -1,4 +1,4 @@
-// ONNX encoder of live-caught v0.6.0 (CQT-ResNet embedding + singing head),
+// ONNX encoder of live-caught v0.7.0 (CQT-ResNet embedding + singing head),
 // INT8 on onnxruntime-web WASM, one 8 s shingle per run (the model's batch is fixed at 1).
 import * as ort from "onnxruntime-web";
 import { N_BINS } from "./cqt.ts";

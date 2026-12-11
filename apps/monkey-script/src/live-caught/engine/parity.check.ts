@@ -95,7 +95,7 @@ const labelAt = (segs: { start_s: number; end_s: number; label: string }[], t: n
     for (const s of segs) if (t >= s.start_s && t < s.end_s) return s.label;
     return "?";
 };
-const want = (ref.ranges as { start_s: number; end_s: number; label: string }[]).map((r) => ({
+const want = (ref.ranges_refined as { start_s: number; end_s: number; label: string }[]).map((r) => ({
     ...r,
     label: r.label === "Not Singing" ? "not_singing" : r.label === "Unknown Song" ? "unknown_song" : r.label,
 }));
@@ -104,6 +104,19 @@ let agree = 0;
 const N = Math.floor(dur * 10);
 for (let i = 0; i < N; i++) if (labelAt(want, i / 10 + 0.05) === labelAt(have, i / 10 + 0.05)) agree++;
 if (process.env.LC_DUMP) { for (const s of tl.segments) console.log(s.start_s, s.end_s, s.label, s.songId?.slice(0,8), s.songPos_s); for (const r of want) console.log("ref", r.start_s, r.end_s, r.label.slice(0,8)); }
+// Boundary errors of every reference song and of every Unknown Song, matched by label and overlap.
+const bErr: string[] = [];
+const bs: number[] = [];
+const be: number[] = [];
+for (const r of want) {
+    if (r.label === "not_singing") continue;
+    const m = have.filter((h) => h.label === r.label && h.end_s > r.start_s && h.start_s < r.end_s).sort((a, b) => b.end_s - b.start_s - (a.end_s - a.start_s))[0];
+    if (!m) { bErr.push(`${r.label.slice(0, 8)} missing`); continue; }
+    bs.push(Math.abs(m.start_s - r.start_s));
+    be.push(Math.abs(m.end_s - r.end_s));
+    bErr.push(`${r.label.slice(0, 8)} start ${(m.start_s - r.start_s).toFixed(1)} end ${(m.end_s - r.end_s).toFixed(1)}`);
+}
+
 const ids = (xs: { label: string }[]) => xs.map((x) => x.label).filter((l) => l.length > 20);
 const idsOk = ids(want).join() === ids(have).join();
 
@@ -185,6 +198,7 @@ console.log(`embedding cosine min ${cosMin.toFixed(6)}`);
 console.log(`singing max|dp|      ${pMax.toExponential(2)}`);
 console.log(`timeline agreement   ${((100 * agree) / N).toFixed(2)}% on a 0.1 s grid`);
 console.log(`song ids             ${idsOk ? "identical" : "DIFFER"}  ts=[${ids(have).map((s) => s.slice(0, 8))}] ref=[${ids(want).map((s) => s.slice(0, 8))}]`);
+console.log(`boundary errors      start max ${Math.max(0, ...bs).toFixed(2)} s, end max ${Math.max(0, ...be).toFixed(2)} s  [${bErr.join("; ")}]`);
 console.log(`songPos_s worst diff ${posWorst.toFixed(2)} s  (${posRows.join("; ")})`);
 console.log(`now check           ${((100 * nowAgree) / emissions.length).toFixed(2)}% of ${emissions.length} emissions agree on the label; worst position error ${nowPosWorst.toFixed(2)} s over ${nowPosN} song emissions`);
 if (nowMiss.length) console.log(`now mismatches       ${nowMiss.length}: ${nowMiss.slice(0, 40).join("; ")}`);

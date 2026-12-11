@@ -1,5 +1,5 @@
 // What song detection needs:
-//   - the INT8 ONNX encoder from the RanolP/live-caught v0.6.0 release
+//   - the INT8 ONNX encoder from the RanolP/live-caught v0.7.0 release
 //     (~1.4 MB), fetched here and kept in Cache Storage. GitHub release
 //     downloads redirect to a host without CORS headers, so it goes through
 //     GM_xmlhttpRequest (@connect hosts);
@@ -9,9 +9,9 @@ import { getLogger } from "../shared/logtape.ts";
 
 const logger = getLogger(["live-caught", "assets"]);
 
-export const MODEL_URL = "https://github.com/RanolP/live-caught/releases/download/v0.6.0/cqt_resnet_p_db_only_8s_v0.6.0_singing_uint8.onnx";
+export const MODEL_URL = "https://github.com/RanolP/live-caught/releases/download/v0.7.0/cqt_resnet_p_db_only_8s_v0.6.0_singing_uint8.onnx";
 export const DB_BASE = "https://ranolp.github.io/live-caught/db/";
-export const ARTISTS_URL = "https://raw.githubusercontent.com/RanolP/live-caught/v0.6.0/catalog/artists.jsonl";
+export const ARTISTS_URL = "https://raw.githubusercontent.com/RanolP/live-caught/v0.7.0/catalog/artists.jsonl";
 export const WASM_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
 const CACHE = "chan-necessity-live-caught-v2";
 const MODEL_TIMEOUT_MS = 120_000;

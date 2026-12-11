@@ -1,5 +1,5 @@
 // Messages between the page (index.ts) and the song detection worker
-// (worker/main.ts), which runs the live-caught v0.6.0 pipeline on the CPU:
+// (worker/main.ts), which runs the live-caught v0.7.0 pipeline on the CPU:
 // 16 kHz PCM -> log-CQT -> INT8 encoder + singing head (onnxruntime-web WASM)
 // -> Stage-1 retrieval -> Stage-2 alignment -> Stage-3 tracker -> timeline.
 //

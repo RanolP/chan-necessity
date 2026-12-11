@@ -25,7 +25,7 @@ const db = await Lcvt1Db.open(async (path, range) => {
 });
 const encoder = await createEncoder(bytes(join(root, "engine-dev/live-caught/model/release_singing_uint8.onnx")));
 const pipe = new Pipeline({ db, encoder, artists: new Map(), horizonS: hz === "inf" ? Infinity : Number(hz) });
-const internals = pipe as unknown as { cqt: { data: Float32Array; frames: number; base: number } };
+const internals = pipe as unknown as { cqt: { data: Float32Array; frames: number; base: number }; features: { bytes: number; length: number } };
 
 const HOP = 2 * SAMPLE_RATE;
 const total = hours * 3600;
@@ -48,7 +48,7 @@ for (let t = 0; t < total; t += 2) {
         const c = internals.cqt;
         const last = tlMs.slice(-30);
         console.log(
-            `t=${((t + 2) / 3600).toFixed(2)} h  heapUsed ${mb(m.heapUsed)} MB  rss ${mb(m.rss)} MB  cqt.data ${c.data.length} floats (${mb(c.data.byteLength)} MB) held ${c.frames - c.base} of ${c.frames} frames  segments ${tl.segments.length}  timeline() median of last 30: ${med(last)} ms`,
+            `t=${((t + 2) / 3600).toFixed(2)} h  heapUsed ${mb(m.heapUsed)} MB  rss ${mb(m.rss)} MB  cqt.data ${c.data.length} floats (${mb(c.data.byteLength)} MB) held ${c.frames - c.base} of ${c.frames} frames  compact store ${(internals.features.bytes / 1048576).toFixed(1)} MB (${internals.features.length} rows)  segments ${tl.segments.length}  timeline() median of last 30: ${med(last)} ms`,
         );
     }
 }

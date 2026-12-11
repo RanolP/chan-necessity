@@ -1,9 +1,11 @@
-// Streaming orchestration of the live-caught v0.6.0 pipeline: PCM -> CQT -> shingles ->
+// Streaming orchestration of the live-caught v0.7.0 pipeline: PCM -> CQT -> shingles ->
 // encoder -> Stage-1 -> three context trackers (8/16/24 s) -> finalize -> timeline.
 import type { Segment, TimelineMessage } from "../protocol.ts";
 import { CqtStream, SAMPLE_RATE, FPS } from "./cqt.ts";
 import { type Encoder, EMB_DIM, HOP_F, shingleCount, shingleInput } from "./encoder.ts";
 import { type Lcvt1Db, SONG_AID_STRIDE, displayArtist, displayTitle } from "./lcvt1.ts";
+import { FeatureStore } from "./features.ts";
+import { NOT_SINGING, type Piece, UNKNOWN, refineBatch } from "./refine.ts";
 import { extractMultisignal } from "./signals.ts";
 import { finalTimeline, smoothSinging, type SongRange } from "./singing.ts";
 import {
@@ -26,6 +28,8 @@ const CTX = [
 const HOP_S = 2;
 /** Audio before the all-contexts frontier that a later step may still change. */
 const SETTLE_MARGIN_S = 10;
+/** Seconds of compact per-frame features (not raw CQT) kept for boundary refinement; a song is at most about 10 minutes. */
+export const FEATURE_S = 600;
 /** Seconds of recent state a pipeline keeps by default; a song is at most about 10 minutes, a lock needs about 12 s. */
 export const HORIZON_S = 60;
 
@@ -78,12 +82,16 @@ export class Pipeline {
     private readonly artists: Map<string, string>;
     private readonly cqt = new CqtStream();
     private readonly horizonS: number;
+    private readonly features: FeatureStore;
     private embs = new Rolling<Float32Array>();
     private sing = new Rolling<number>();
     private readonly trackers = CTX.map(() => new Stage3Tracker(this.dbRef()));
     private stepped = CTX.map(() => new Rolling<Stepped>());
     private chosen = new Rolling<Observation>();
-    /** The last timeline's segments; the part before the window is frozen from it. */
+    /** Segments before `committedS`: frozen and boundary-refined, never reported again differently. */
+    private committed: Segment[] = [];
+    private committedS = 0;
+    /** The last timeline's segments after `committedS`; the part before the window is frozen from it. */
     private out: Segment[] = [];
     private cache = new FinalizeCache();
     private flushed = false;
@@ -94,6 +102,12 @@ export class Pipeline {
         this.encoder = opts.encoder;
         this.artists = opts.artists;
         this.horizonS = opts.horizonS ?? HORIZON_S;
+        this.features = new FeatureStore(Number.isFinite(this.horizonS) ? FEATURE_S : Infinity);
+    }
+
+    /** Bytes the compact refinement features hold. */
+    get featureBytes(): number {
+        return this.features.bytes;
     }
 
     private dbRef() {
@@ -113,6 +127,9 @@ export class Pipeline {
         this.stepped.forEach((r) => r.clear());
         this.chosen.clear();
         this.out = [];
+        this.committed = [];
+        this.committedS = 0;
+        this.features.reset();
         this.cache.clear();
         this.flushed = false;
     }
@@ -130,6 +147,7 @@ export class Pipeline {
     }
 
     private async advance(end: boolean): Promise<void> {
+        this.features.push(this.cqt.data, this.cqt.base, this.cqt.frames);
         const n = shingleCount(this.cqt.frames);
         while (this.embs.length < n) {
             const k = this.embs.length;
@@ -191,6 +209,59 @@ export class Pipeline {
     }
 
     /**
+     * Refines and commits the leading finished segments of `out`: those ending before `freeze`, up to the last
+     * one with a song or an Unknown Song in it (a Not Singing stretch may still be eaten by the next piece's start).
+     * Everything when the stream is flushed.
+     */
+    private async commit(freeze: number, dur: number): Promise<void> {
+        const out = this.out;
+        let n = 0;
+        if (this.flushed) n = out.length;
+        else {
+            for (let i = 0; i < out.length && out[i]!.end_s <= freeze + 1e-6; i++) if (out[i]!.label !== "not_singing") n = i + 1;
+        }
+        if (n === 0) return;
+        const piece = (s: Segment): Piece => ({ start: s.start_s, end: s.end_s, label: s.label === "song" ? s.songId! : s.label, song: s.label === "song", src: s });
+        const batch = out.slice(0, n).map(piece);
+        const rest = out.slice(n).map(piece);
+        const songIds = batch.filter((p) => p.song).map((p) => p.label);
+        const idxs = songIds.map((u) => this.db.songIdxOf(u)).filter((i): i is number => i !== undefined);
+        await this.db.ensureSongs(idxs);
+        const lastOf = (pred: (s: Segment) => boolean) => this.committed.reduce((m, s) => (pred(s) ? Math.max(m, s.end_s) : m), 0);
+        const refined = refineBatch(batch, {
+            q: this.features.rows5(),
+            sig: this.features.activity(),
+            refs: (u) => {
+                const aids = this.db.arrangements(u, 0).filter((a) => this.db.track(a) !== null);
+                return { aids, tracks: aids.map((a) => this.db.track(a)!) };
+            },
+            prevSongEndS: lastOf((s) => s.label === "song"),
+            prevActiveEndS: lastOf((s) => s.label !== "not_singing"),
+            nextSongStartS: rest.find((p) => p.song)?.start ?? Infinity,
+            nextActiveStartS: rest.find((p) => p.label !== NOT_SINGING)?.start ?? dur,
+        });
+        const done: Segment[] = refined.map((p) => {
+            const start_s = round(p.start, 1);
+            const end_s = round(p.end, 1);
+            const src = p.src as Segment | undefined;
+            if (p.song && src) return { ...src, start_s, end_s, songPos_s: src.songPos_s === undefined ? undefined : round(src.songPos_s + start_s - src.start_s, 1) };
+            return { start_s, end_s, label: p.label === UNKNOWN ? "unknown_song" : "not_singing" };
+        });
+        for (const seg of done) {
+            const last = this.committed[this.committed.length - 1];
+            if (last && last.label === seg.label && last.songId === seg.songId && Math.abs(last.end_s - seg.start_s) < 0.05) last.end_s = seg.end_s;
+            else this.committed.push(seg);
+        }
+        this.committedS = this.committed[this.committed.length - 1]?.end_s ?? 0;
+        // a refined piece may have grown into the pending part: it starts where the committed part ends
+        this.out = out.slice(n).flatMap((s): Segment[] => {
+            if (s.end_s <= this.committedS + 1e-6) return [];
+            if (s.start_s >= this.committedS) return [s];
+            return [{ ...s, start_s: this.committedS, songPos_s: s.songPos_s === undefined ? undefined : round(s.songPos_s + this.committedS - s.start_s, 1) }];
+        });
+    }
+
+    /**
      * The whole timeline so far; the tail beyond the all-contexts frontier is provisional.
      * Only the window is finalized again: what ended before it is carried over from the last call.
      */
@@ -248,7 +319,7 @@ export class Pipeline {
             };
         });
         // Join the frozen part to the fresh one; a song cut by the window keeps its earlier start and position.
-        const all = frozen;
+        const tail = frozen;
         const fresh: Segment[] = [];
         for (const seg of segments) {
             if (seg.end_s <= freeze) continue;
@@ -258,11 +329,13 @@ export class Pipeline {
                 fresh.push({ ...seg, start_s: freeze, songPos_s: seg.songPos_s === undefined ? undefined : round(seg.songPos_s + freeze - seg.start_s, 1) });
         }
         fresh.forEach((seg, i) => {
-            const last = all[all.length - 1];
+            const last = tail[tail.length - 1];
             if (i === 0 && last && last.label === seg.label && last.songId === seg.songId && Math.abs(last.end_s - seg.start_s) < 0.05) last.end_s = seg.end_s;
-            else all.push(seg);
+            else tail.push(seg);
         });
-        this.out = all;
+        this.out = tail;
+        await this.commit(freeze, dur);
+        const all = [...this.committed, ...this.out];
         const settledUntil = this.flushed ? dur : Math.max(0, HOP_S * this.chosen.length - SETTLE_MARGIN_S);
         return { type: "timeline", segments: all, settledUntil, processed: dur, final: this.flushed };
     }

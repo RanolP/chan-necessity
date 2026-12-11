@@ -1,4 +1,4 @@
-// Stage-3 tracker and the segment finalizer of live-caught v0.6.0
+// Stage-3 tracker and the segment finalizer of live-caught v0.7.0
 // (`Stage3StreamTracker` and `finalize_stream_segments`).
 import { FPS } from "./cqt.ts";
 import { type Track, TRACK_FPS, extractMultisignal } from "./signals.ts";

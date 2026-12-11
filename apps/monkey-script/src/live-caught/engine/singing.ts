@@ -1,4 +1,4 @@
-// Singing-state smoothing and the final timeline of live-caught v0.6.0
+// Singing-state smoothing and the final timeline of live-caught v0.7.0
 // (`smooth_singing`, `final_timeline` of range_eval.py).
 
 export interface Range {
