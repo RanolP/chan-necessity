@@ -1,5 +1,4 @@
-// The source of the detection worker. Until the real engine worker is wired
-// in (the tsdown virtual module for worker/main.ts), this is the stub.
-import { STUB_WORKER_SOURCE } from "./stub-worker.ts";
+// The source of the detection worker (worker/main.ts), bundled by tsdown.
+import SOURCE from "virtual:live-caught-worker";
 
-export const workerSource = (): string => STUB_WORKER_SOURCE;
+export const workerSource = (): string => SOURCE;

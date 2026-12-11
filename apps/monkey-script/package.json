@@ -16,6 +16,7 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "@logtape/logtape": "^2.3.11"
+    "@logtape/logtape": "^2.3.11",
+    "onnxruntime-web": "1.31.1"
   }
 }

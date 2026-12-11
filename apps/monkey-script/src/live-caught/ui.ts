@@ -1,11 +1,12 @@
-// Provisional UI on the player: a small chip at the player's top left (status
-// or progress, and on a live page the current song), and song marks on the
-// seek bar of a VOD. Nothing here takes a click except a mark.
+// Provisional UI on the player: a small chip centred at the bottom of the
+// video, above the control bar (status or progress, and the current song with
+// its position in the song), and song marks on the seek bar of a VOD.
+// Nothing here takes a click except a mark.
 import type { Segment } from "./protocol.ts";
 
 const ROOT = "cb-lc";
 const STYLE = `
-    .${ROOT}-chip { position: absolute; top: 14px; left: 14px; z-index: 20; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; pointer-events: none; }
+    .${ROOT}-chip { position: absolute; bottom: 72px; left: 50%; transform: translateX(-50%); z-index: 20; display: flex; flex-direction: column; gap: 4px; align-items: center; pointer-events: none; }
     .${ROOT}-chip > div { padding: 4px 10px; border-radius: 6px; font-size: 13px; line-height: 18px; color: #fff; background: rgba(0, 0, 0, .6); backdrop-filter: blur(6px); max-width: 60vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .${ROOT}-chip > div[data-kind="status"] { color: rgba(255, 255, 255, .8); font-size: 12px; }
     .${ROOT}-marks { position: absolute; left: 0; right: 0; bottom: 0; height: 100%; pointer-events: none; z-index: 3; }
@@ -23,10 +24,12 @@ const fmt = (s: number) => {
     const m = String(Math.floor((t % 3600) / 60)).padStart(h ? 2 : 1, "0");
     return `${h ? `${h}:` : ""}${m}:${String(t % 60).padStart(2, "0")}`;
 };
-export const segmentLabel = (seg: Segment | undefined): string | null => {
+/** With `at` (media/capture seconds), a known song also gets its position. */
+export const segmentLabel = (seg: Segment | undefined, at?: number): string | null => {
     if (!seg || seg.label === "not_singing") return null;
     if (seg.label === "unknown_song") return "♪ 모르는 노래";
-    return `♪ ${seg.title ?? "?"}${seg.artist ? ` - ${seg.artist}` : ""}`;
+    const pos = at !== undefined && seg.songPos_s !== undefined ? ` · ${fmt(Math.max(0, seg.songPos_s + at - seg.start_s))}` : "";
+    return `♪ ${seg.title ?? "?"}${seg.artist ? ` - ${seg.artist}` : ""}${pos}`;
 };
 
 export function createUi() {

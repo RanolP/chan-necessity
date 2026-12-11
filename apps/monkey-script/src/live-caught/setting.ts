@@ -1,4 +1,4 @@
-// The on/off switch of song detection. Default off: it downloads ~70 MB of
+// The on/off switch of song detection. Default off: it downloads ~18 MB of
 // assets and runs CPU inference, so the viewer opts in from the settings
 // panel, which flips this and tells the feature through SETTING_EVENT.
 export const KEY_ENABLED = "live-caught.enabled";

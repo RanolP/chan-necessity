@@ -1,0 +1,27 @@
+[project]
+name = "live-caught-engine-dev"
+version = "0.0.0"
+description = "Reference + export tooling for the TS live-caught engine"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "live-caught",
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "torch>=2.5",
+    "onnx>=1.17",
+    "onnxruntime>=1.20",
+    "onnxscript>=0.1",
+    "yt-dlp>=2026.12.6",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+live-caught = { path = "../../../../../live-caught", editable = true }
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

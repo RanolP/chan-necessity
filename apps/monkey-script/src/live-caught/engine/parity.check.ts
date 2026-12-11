@@ -1,0 +1,132 @@
+// Run: node src/live-caught/engine/parity.check.ts [dbDir] [pcm.f32] [model.onnx]
+// Needs engine-dev/live-caught/golden (scripts/reference_lcvt1.py) and a local copy of the lcvt1 DB.
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { CqtStream, N_BINS, SAMPLE_RATE } from "./cqt.ts";
+import { type Encoded, type Encoder, createEncoder } from "./encoder.ts";
+import { Lcvt1Db } from "./lcvt1.ts";
+import { parseNpy, readNpz } from "./npz.ts";
+import { Pipeline } from "./pipeline.ts";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const G = join(root, "engine-dev/live-caught/golden");
+const dbDir = process.argv[2] ?? process.env.LC_DB;
+const pcmPath = process.argv[3] ?? join(G, "slice_2400_1500.f32");
+const modelPath = process.argv[4] ?? join(root, "engine-dev/live-caught/model/release_singing_uint8.onnx");
+if (!dbDir) throw new Error("pass the lcvt1 DB directory (or set LC_DB)");
+
+const bytes = (p: string) => new Uint8Array(readFileSync(p));
+const pcmBytes = readFileSync(pcmPath);
+const pcm = new Float32Array(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength / 4);
+const dur = pcm.length / SAMPLE_RATE;
+const ref = JSON.parse(readFileSync(join(G, "ref_lcvt1.json"), "utf8"));
+
+const db = await Lcvt1Db.open(async (path, range) => {
+    const b = bytes(join(dbDir, path));
+    return range ? b.subarray(range[0], range[0] + range[1]) : b;
+});
+
+const inner = await createEncoder(bytes(modelPath));
+const got: Encoded[] = [];
+const encMs: number[] = [];
+const encoder: Encoder = {
+    async encode(x) {
+        const t = performance.now();
+        const e = await inner.encode(x);
+        encMs.push(performance.now() - t);
+        got.push({ emb: Float32Array.from(e.emb), p: e.p });
+        return e;
+    },
+};
+
+const pipe = new Pipeline({ db, encoder, artists: new Map() });
+const hopMs: number[] = [];
+const t0 = performance.now();
+const HOP = 2 * SAMPLE_RATE;
+for (let a = 0; a < pcm.length; a += HOP) {
+    const t = performance.now();
+    await pipe.push(pcm.subarray(a, Math.min(pcm.length, a + HOP)));
+    hopMs.push(performance.now() - t);
+}
+await pipe.flush();
+const tl = await pipe.timeline();
+const totalMs = performance.now() - t0;
+
+// CQT against the reference frontend, on its own stream so the pipeline's copy is untouched.
+const cq = new CqtStream();
+cq.push(pcm);
+const refCqt = parseNpy(bytes(join(G, "cqt.npy")));
+const T = refCqt.shape[1]!;
+const rc = refCqt.data as Float32Array;
+let cqtMax = 0;
+for (let t = 0; t < Math.min(T, cq.frames); t++)
+    for (let f = 0; f < N_BINS; f++) cqtMax = Math.max(cqtMax, Math.abs(cq.data[t * N_BINS + f]! - rc[f * T + t]!));
+
+const npz = await readNpz(readFileSync(join(G, "enc_ort_release.npz")).buffer.slice(0) as ArrayBuffer);
+const re = npz.emb!.data as Float32Array;
+const rp = npz.p!.data as Float32Array;
+if (got.length !== rp.length) throw new Error(`shingles ${got.length} != ${rp.length}`);
+let cosMin = 1;
+let pMax = 0;
+for (let k = 0; k < got.length; k++) {
+    let d = 0;
+    for (let j = 0; j < 128; j++) d += got[k]!.emb[j]! * re[k * 128 + j]!;
+    cosMin = Math.min(cosMin, d);
+    pMax = Math.max(pMax, Math.abs(got[k]!.p - rp[k]!));
+}
+
+// Timeline on a 0.1 s grid.
+const labelAt = (segs: { start_s: number; end_s: number; label: string }[], t: number) => {
+    for (const s of segs) if (t >= s.start_s && t < s.end_s) return s.label;
+    return "?";
+};
+const want = (ref.ranges as { start_s: number; end_s: number; label: string }[]).map((r) => ({
+    ...r,
+    label: r.label === "Not Singing" ? "not_singing" : r.label === "Unknown Song" ? "unknown_song" : r.label,
+}));
+const have = tl.segments.map((s) => ({ ...s, label: s.label === "song" ? s.songId! : s.label }));
+let agree = 0;
+const N = Math.floor(dur * 10);
+for (let i = 0; i < N; i++) if (labelAt(want, i / 10 + 0.05) === labelAt(have, i / 10 + 0.05)) agree++;
+const ids = (xs: { label: string }[]) => xs.map((x) => x.label).filter((l) => l.length > 20);
+const idsOk = ids(want).join() === ids(have).join();
+
+// Reference song positions from the Python observations: segStart - median(startS - offsetS) over its tracked steps.
+const median = (xs: number[]) => {
+    const s = [...xs].sort((a, b) => a - b);
+    const m = s.length >> 1;
+    return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
+};
+let posWorst = 0;
+const posRows: string[] = [];
+for (const s of tl.segments) {
+    if (s.label !== "song") continue;
+    const xs: number[] = [];
+    ref.steps.forEach((st: { t: number; c: number }, i: number) => {
+        const o = ref.per_ctx[i][String(st.c)];
+        if (st.t >= s.start_s && st.t < s.end_s && o.sid === s.songId && o.tracked) xs.push(st.t - o.offset_s);
+    });
+    const exp = Math.max(0, s.start_s - median(xs));
+    const d = Math.abs(exp - s.songPos_s!);
+    posWorst = Math.max(posWorst, d);
+    posRows.push(`${s.songId!.slice(0, 8)} ts=${s.songPos_s} ref=${exp.toFixed(1)}`);
+}
+
+hopMs.sort((a, b) => a - b);
+encMs.sort((a, b) => a - b);
+const q = (xs: number[], p: number) => xs[Math.min(xs.length - 1, Math.floor(xs.length * p))]!;
+console.log(`slice ${dur.toFixed(0)} s, shingles ${got.length}, segments ${tl.segments.length}`);
+console.log(`cqt max|diff|        ${cqtMax.toExponential(2)}`);
+console.log(`embedding cosine min ${cosMin.toFixed(6)}`);
+console.log(`singing max|dp|      ${pMax.toExponential(2)}`);
+console.log(`timeline agreement   ${((100 * agree) / N).toFixed(2)}% on a 0.1 s grid`);
+console.log(`song ids             ${idsOk ? "identical" : "DIFFER"}  ts=[${ids(have).map((s) => s.slice(0, 8))}] ref=[${ids(want).map((s) => s.slice(0, 8))}]`);
+console.log(`songPos_s worst diff ${posWorst.toFixed(2)} s  (${posRows.join("; ")})`);
+console.log(`per 2 s hop          median ${q(hopMs, 0.5).toFixed(0)} ms, p95 ${q(hopMs, 0.95).toFixed(0)} ms, max ${hopMs[hopMs.length - 1]!.toFixed(0)} ms`);
+console.log(`encoder per shingle  median ${q(encMs, 0.5).toFixed(1)} ms, p95 ${q(encMs, 0.95).toFixed(1)} ms`);
+console.log(`total                ${(totalMs / 1000).toFixed(1)} s for ${dur.toFixed(0)} s of audio`);
+if ((100 * agree) / N < 99 || !idsOk || posWorst > 1 || cosMin < 0.999) {
+    console.log("PARITY FAIL");
+    process.exitCode = 1;
+}

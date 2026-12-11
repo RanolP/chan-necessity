@@ -2,29 +2,33 @@ import { build as rolldown, type Plugin } from "rolldown";
 import { defineConfig } from "tsdown";
 import { meta, renderMeta } from "./userscript.config.ts";
 
-// The STT worker runs from a Blob URL, so it cannot load sibling files.
-// It is bundled on its own as one ESM module and imported by the page side
-// as a string through this virtual module.
-const WORKER_ID = "virtual:captions-worker";
-const sttWorker: Plugin = {
-    name: "chan-necessity:captions-worker",
-    resolveId(id) {
-        return id === WORKER_ID ? "\0" + WORKER_ID : null;
-    },
-    async load(id) {
-        if (id !== "\0" + WORKER_ID) return null;
-        const out = await rolldown({
-            input: "src/captions/worker/main.ts",
-            platform: "browser",
-            write: false,
-            output: { format: "esm", minify: false, codeSplitting: false },
-        });
-        const chunks = out.output.filter((o) => o.type === "chunk");
-        if (chunks.length !== 1) throw new Error(`captions worker: expected 1 chunk, got ${chunks.map((c) => c.fileName).join(", ")}`);
-        for (const f of chunks[0].moduleIds) this.addWatchFile(f);
-        return `export default ${JSON.stringify(chunks[0].code)};`;
-    },
-};
+// A Web Worker runs from a Blob URL, so it cannot load sibling files. Each
+// worker is bundled on its own as one ESM module and imported by the page
+// side as a string through a virtual module.
+function workerModule(name: string, id: string, input: string): Plugin {
+    return {
+        name: `chan-necessity:${name}`,
+        resolveId(source) {
+            return source === id ? "\0" + id : null;
+        },
+        async load(source) {
+            if (source !== "\0" + id) return null;
+            const out = await rolldown({
+                input,
+                platform: "browser",
+                write: false,
+                output: { format: "esm", minify: false, codeSplitting: false },
+            });
+            const chunks = out.output.filter((o) => o.type === "chunk");
+            if (chunks.length !== 1) throw new Error(`${name}: expected 1 chunk, got ${chunks.map((c) => c.fileName).join(", ")}`);
+            for (const f of chunks[0].moduleIds) this.addWatchFile(f);
+            return `export default ${JSON.stringify(chunks[0].code)};`;
+        },
+    };
+}
+
+const sttWorker = workerModule("captions-worker", "virtual:captions-worker", "src/captions/worker/main.ts");
+const liveCaughtWorker = workerModule("live-caught-worker", "virtual:live-caught-worker", "src/live-caught/worker/main.ts");
 
 export default defineConfig({
     entry: { "chan-necessity": "src/main.ts" },
@@ -38,5 +42,5 @@ export default defineConfig({
     outputOptions: { entryFileNames: "[name].user.js" },
     banner: renderMeta(meta),
     deps: { alwaysBundle: [/.*/] },
-    plugins: [sttWorker],
+    plugins: [sttWorker, liveCaughtWorker],
 });

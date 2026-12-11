@@ -220,8 +220,8 @@ const logger = getLogger(["settings"]);
                 logger.info("expand {key} {on}", { key, on: expand[key] });
                 return expand[key];
             });
-        // 곡 자동 인식 (실험): off by default; downloads ~70 MB and runs CPU inference.
-        addRow("곡 자동 인식 (실험, 약 70MB 다운로드)", songDetectionOn(), () => {
+        // 곡 자동 인식 (실험): off by default; downloads ~18 MB and runs CPU inference.
+        addRow("곡 자동 인식 (실험, 약 18MB 다운로드)", songDetectionOn(), () => {
             setSongDetection(!songDetectionOn());
             logger.info("song detection {on}", { on: songDetectionOn() });
             return songDetectionOn();

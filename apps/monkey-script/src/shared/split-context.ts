@@ -4,8 +4,8 @@
 // to three /live/<id> iframes, and the script runs again inside each. A column frame learns its place from the
 // dataset of its <iframe> element (same origin): cbCol (channel id), cbPan
 // (the position's starting pan), cbPanMin/cbPanMax (the range the column's
-// slider may move in) and cbStt ("1" in the one column that may run
-// subtitles). The host may rewrite these at any time; readers poll them.
+// slider may move in), cbStt ("1" in the one column that may run
+// subtitles) and cbCols (how many columns the host shows). The host may rewrite these at any time; readers poll them.
 // Published by captions/index.ts on the top window; the captions module
 // owns the full shape.
 export interface SttHub<Reply = unknown, Request extends object = object> {
@@ -33,6 +33,8 @@ export interface SplitContext {
     enterHost(): void;
     panRange(): PanRange | null;
     sttHere(): boolean;
+    /** Columns on screen: 1 outside split view and in a lone column. */
+    columns(): number;
     hub(): SttHub | null;
 }
 
@@ -72,6 +74,7 @@ export const cbSplit: SplitContext = (() => {
         },
         // The host shell has no player; subtitles run in a column frame.
         sttHere: () => (frame ? el?.dataset.cbStt === "1" : !(booted && onSplitPath())),
+        columns: () => (frame ? Math.max(1, Number(el?.dataset.cbCols) || 1) : 1),
         hub: () => {
             try {
                 return window.top?.ChzzkBestSttHub ?? null;

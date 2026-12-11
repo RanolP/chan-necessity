@@ -5,5 +5,5 @@
   },
   "include": [],
   "exclude": [],
-  "files": ["src/captions/worker/main.ts"]
+  "files": ["src/captions/worker/main.ts", "src/live-caught/worker/main.ts"]
 }

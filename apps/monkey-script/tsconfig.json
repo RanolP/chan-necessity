@@ -12,5 +12,5 @@
     "skipLibCheck": true
   },
   "include": ["src", "userscript.config.ts", "tsdown.config.ts"],
-  "exclude": ["src/captions/worker"]
+  "exclude": ["src/captions/worker", "src/live-caught/worker", "src/live-caught/engine/parity.check.ts"]
 }

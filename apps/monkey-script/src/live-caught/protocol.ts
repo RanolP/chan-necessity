@@ -13,12 +13,18 @@ export interface LoadMessage {
     type: "load";
     /** INT8 ONNX with outputs `embedding` [N,128] and `singing` [N]. */
     model: ArrayBuffer;
-    /** live_caught_music_db_v0.6.0.lcvdb.npz bytes. */
-    db: ArrayBuffer;
-    /** Stage-1 CSLS reference hubness, f32 [rows], precomputed for this DB. */
-    hub: ArrayBuffer;
-    /** catalog_works_v0.6.0.jsonl text. */
-    works: string;
+    /**
+     * Base URL of the live-caught lcvt1 HTTP DB (manifest.json, s1_meta.bin,
+     * leaf/stage-2 packs), e.g. https://ranolp.github.io/live-caught/db/.
+     * The worker reads it itself with fetch and Range requests (CORS *).
+     */
+    dbBase: string;
+    /**
+     * URL of the catalog's artists.jsonl ({id, name:{original,ko,..}} per
+     * line); the worker fetches it itself (CORS *) and resolves a song's
+     * artist uuids to names.
+     */
+    artistsUrl: string;
     /** Base URL of the onnxruntime-web .wasm files. */
     wasmBase: string;
     logLevel?: LogLevel;
@@ -48,6 +54,12 @@ export interface Segment {
     songId?: string;
     title?: string;
     artist?: string;
+    /**
+     * Position in the reference song at `start_s`, in seconds (the slope-1
+     * alignment offset), only for "song". At time t inside the segment the
+     * song is at songPos_s + (t - start_s).
+     */
+    songPos_s?: number;
     /** Key shift against the reference, in semitones. */
     semitone?: number;
 }

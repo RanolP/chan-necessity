@@ -26,3 +26,8 @@ declare function GM_getValue(key: string): unknown;
 declare function GM_setValue(key: string, value: unknown): void;
 declare function GM_xmlhttpRequest<T = unknown>(details: GMXhrDetails<T>): { abort(): void };
 declare const unsafeWindow: Window & typeof globalThis;
+
+declare module "virtual:live-caught-worker" {
+    const source: string;
+    export default source;
+}

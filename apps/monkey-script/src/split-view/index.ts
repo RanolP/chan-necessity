@@ -884,6 +884,7 @@ const logger = getLogger(["split-view"]);
         }
         function syncFrame(c: Column, p: Pos, stt: boolean) {
             c.frame!.dataset.cbStt = stt ? "1" : "0";
+            c.frame!.dataset.cbCols = String(cols.length);
             // Re-renders keep the column's own pan; only a new position
             // resets it, pushed now rather than on the frame's next tick.
             if (c.frame!.dataset.cbPanMin === String(PAN[p].min) && c.frame!.dataset.cbPanMax === String(PAN[p].max)) return;
@@ -959,6 +960,7 @@ const logger = getLogger(["split-view"]);
             const p = positions(cols.length)[i] ?? "C";
             writePan(frame, p);
             frame.dataset.cbStt = i === 0 ? "1" : "0";
+            frame.dataset.cbCols = String(cols.length);
             frame.allow = "autoplay; fullscreen; picture-in-picture; clipboard-write";
             frame.allowFullscreen = true;
             frame.title = c.name.textContent ?? "";
