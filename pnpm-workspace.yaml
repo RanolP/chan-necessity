@@ -4,3 +4,5 @@ packages:
 # Dependencies whose install scripts pnpm may run; any other build script is blocked.
 allowBuilds:
   esbuild: true
+  # onnxruntime-web -> protobufjs: its postinstall only prints a version notice
+  protobufjs: false
