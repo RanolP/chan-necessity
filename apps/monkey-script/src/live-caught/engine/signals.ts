@@ -23,13 +23,13 @@ function l2Rows(x: Float64Array, t: number, off: number, out: Float32Array): voi
     }
 }
 
-/** `cqt` is frame-major 144-wide; the window is frames [from, from+len), cut short at the end of the data. */
-export function extractMultisignal(cqt: Float32Array, frames: number, from: number, len: number): Track {
+/** `cqt` is frame-major 144-wide and starts at absolute frame `base` (`frames` and `from` are absolute); the window is frames [from, from+len), cut short at the end of the data. */
+export function extractMultisignal(cqt: Float32Array, frames: number, from: number, len: number, base = 0): Track {
     const T = Math.max(0, Math.min(len, frames - from));
     const bass = new Float64Array(T * 12);
     const full = new Float64Array(T * 12);
     for (let t = 0; t < T; t++) {
-        const o = (from + t) * N_BINS;
+        const o = (from + t - base) * N_BINS;
         for (let c = 0; c < 12; c++) {
             let b = 0;
             let f = 0;
@@ -54,8 +54,8 @@ export function extractMultisignal(cqt: Float32Array, frames: number, from: numb
         }
     const flux = new Float64Array(T * 4);
     for (let t = 1; t < T; t++) {
-        const o = (from + t) * N_BINS;
-        const p = (from + t - 1) * N_BINS;
+        const o = (from + t - base) * N_BINS;
+        const p = (from + t - 1 - base) * N_BINS;
         for (let band = 0; band < 4; band++) {
             let a = 0;
             for (let b = band * 36; b < band * 36 + 36; b++) a += Math.max(0, Math.max(0, cqt[o + b]!) - Math.max(0, cqt[p + b]!));

@@ -26,6 +26,38 @@ const CTX = [
 const HOP_S = 2;
 /** Audio before the all-contexts frontier that a later step may still change. */
 const SETTLE_MARGIN_S = 10;
+/** Seconds of recent state a pipeline keeps by default; a song is at most about 10 minutes, a lock needs about 12 s. */
+export const HORIZON_S = 60;
+
+/** An array addressed by absolute index whose head can be dropped. */
+class Rolling<T> {
+    off = 0;
+    items: T[] = [];
+    /** Absolute length: one past the newest index. */
+    get length(): number {
+        return this.off + this.items.length;
+    }
+    get(i: number): T | undefined {
+        return this.items[i - this.off];
+    }
+    push(x: T): void {
+        this.items.push(x);
+    }
+    slice(from: number, to: number): T[] {
+        return this.items.slice(from - this.off, to - this.off);
+    }
+    trimTo(cut: number): void {
+        const d = Math.min(cut, this.length) - this.off;
+        if (d > 0) {
+            this.items.splice(0, d);
+            this.off += d;
+        }
+    }
+    clear(): void {
+        this.off = 0;
+        this.items = [];
+    }
+}
 
 interface Stepped {
     o: Observation;
@@ -36,6 +68,8 @@ export interface PipelineOptions {
     db: Lcvt1Db;
     encoder: Encoder;
     artists: Map<string, string>;
+    /** Seconds of recent audio whose state is kept; Infinity keeps everything. Default ${HORIZON_S}. */
+    horizonS?: number;
 }
 
 export class Pipeline {
@@ -43,11 +77,14 @@ export class Pipeline {
     private readonly encoder: Encoder;
     private readonly artists: Map<string, string>;
     private readonly cqt = new CqtStream();
-    private embs: Float32Array[] = [];
-    private sing: number[] = [];
+    private readonly horizonS: number;
+    private embs = new Rolling<Float32Array>();
+    private sing = new Rolling<number>();
     private readonly trackers = CTX.map(() => new Stage3Tracker(this.dbRef()));
-    private stepped: Stepped[][] = CTX.map(() => []);
-    private chosen: Observation[] = [];
+    private stepped = CTX.map(() => new Rolling<Stepped>());
+    private chosen = new Rolling<Observation>();
+    /** The last timeline's segments; the part before the window is frozen from it. */
+    private out: Segment[] = [];
     private cache = new FinalizeCache();
     private flushed = false;
     private input = new Float32Array(144 * 200);
@@ -56,6 +93,7 @@ export class Pipeline {
         this.db = opts.db;
         this.encoder = opts.encoder;
         this.artists = opts.artists;
+        this.horizonS = opts.horizonS ?? HORIZON_S;
     }
 
     private dbRef() {
@@ -69,11 +107,12 @@ export class Pipeline {
 
     reset(): void {
         this.cqt.reset();
-        this.embs = [];
-        this.sing = [];
+        this.embs.clear();
+        this.sing.clear();
         this.trackers.forEach((t) => t.reset());
-        this.stepped = CTX.map(() => []);
-        this.chosen = [];
+        this.stepped.forEach((r) => r.clear());
+        this.chosen.clear();
+        this.out = [];
         this.cache.clear();
         this.flushed = false;
     }
@@ -94,7 +133,7 @@ export class Pipeline {
         const n = shingleCount(this.cqt.frames);
         while (this.embs.length < n) {
             const k = this.embs.length;
-            const e = await this.encoder.encode(shingleInput(this.cqt.data, k, this.input));
+            const e = await this.encoder.encode(shingleInput(this.cqt.data, k, this.input, this.cqt.base));
             if (e.emb.length !== EMB_DIM) throw new Error(`encoder returned ${e.emb.length} dims`);
             this.embs.push(e.emb);
             this.sing.push(e.p);
@@ -109,19 +148,35 @@ export class Pipeline {
             const i = this.chosen.length;
             this.chosen.push(structuredClone(this.pick(i)));
         }
+        this.trim();
+    }
+
+    /** Drops everything older than the horizon behind the newest processed time. */
+    private trim(): void {
+        if (!Number.isFinite(this.horizonS)) return;
+        const floor = Math.min(...this.stepped.map((s) => s.length)) - 1;
+        const cut = Math.min(Math.floor((this.processed - this.horizonS) / HOP_S), floor, this.embs.length);
+        if (cut <= 0) return;
+        this.embs.trimTo(cut);
+        // A singing step covers [2i+3, 2i+5): two older ones still reach into the window.
+        this.sing.trimTo(cut - 2);
+        this.stepped.forEach((r) => r.trimTo(cut));
+        this.chosen.trimTo(cut);
+        this.cqt.trim(cut * HOP_F);
+        this.cache.prune(cut * HOP_F);
     }
 
     private pick(i: number): Observation {
         for (let k = 0; k < CTX.length; k++) {
-            const s = this.stepped[k]![i];
+            const s = this.stepped[k]!.get(i);
             if (s?.locked) return s.o;
         }
-        return this.stepped[CTX.length - 1]![i]!.o;
+        return this.stepped[CTX.length - 1]!.get(i)!.o;
     }
 
     private async step(k: number, i: number, c: number, M: number, n: number): Promise<Stepped> {
         const hits = this.db.searchStage1(i, this.embs.slice(i, Math.min(i + M, n)));
-        const prev = this.stepped[k]![i - 1]?.o;
+        const prev = this.stepped[k]!.get(i - 1)?.o;
         const want = hits.map((h) => h.songIdx);
         if (prev && this.trackers[k]!.locked) want.push(Math.floor(prev.aid / SONG_AID_STRIDE));
         await this.db.ensureSongs(want);
@@ -130,18 +185,23 @@ export class Pipeline {
             const w = this.db.work(h.songIdx);
             if (w) cands.push([w.id, h.songIdx * SONG_AID_STRIDE + h.arrLocal, h.coarseOffsetS, h.rawScore]);
         }
-        const q = extractMultisignal(this.cqt.data, this.cqt.frames, i * HOP_F, c * FPS);
+        const q = extractMultisignal(this.cqt.data, this.cqt.frames, i * HOP_F, c * FPS, this.cqt.base);
         const o = this.trackers[k]!.step(i * HOP_S, i * HOP_S + c, q, cands);
         return { o, locked: this.trackers[k]!.locked && o.tracked };
     }
 
-    /** The whole timeline so far; the tail beyond the all-contexts frontier is provisional. */
+    /**
+     * The whole timeline so far; the tail beyond the all-contexts frontier is provisional.
+     * Only the window is finalized again: what ended before it is carried over from the last call.
+     */
     async timeline(): Promise<TimelineMessage> {
         const dur = this.processed;
-        const obs = this.chosen.map((o) => structuredClone(o));
+        const first = this.chosen.off;
+        const from = first * HOP_S;
+        const obs = this.chosen.items.map((o) => structuredClone(o));
         if (!this.flushed) {
             for (let i = this.chosen.length; ; i++) {
-                const avail = CTX.map((_, k) => this.stepped[k]![i]).filter((s) => s !== undefined);
+                const avail = CTX.map((_, k) => this.stepped[k]!.get(i)).filter((s) => s !== undefined);
                 if (!avail.length) break;
                 obs.push(structuredClone((avail.find((s) => s.locked) ?? avail[avail.length - 1]!).o));
             }
@@ -151,11 +211,22 @@ export class Pipeline {
         for (const o of obs)
             if (o.tracked || (o.peakZ >= cfg.confirmLockPeakZ && o.score >= cfg.confirmLockScore)) songs.add(Math.floor(o.aid / SONG_AID_STRIDE));
         await this.db.ensureSongs(songs);
-        const spans = finalizeSegments(obs, this.dbRef(), this.cqt.data, this.cqt.frames, this.cache);
+        const spans = finalizeSegments(obs, this.dbRef(), this.cqt.data, this.cqt.frames, this.cache, cfg, this.cqt.base);
+        // The window's oldest half is only context for the spans and the singing states (a lock needs
+        // a dozen seconds of hits); what is before `freeze` stays as the last call reported it.
+        const freeze = first > 0 ? from + Math.floor(this.horizonS / 2 / HOP_S) * HOP_S : 0;
+        const frozen: Segment[] = [];
+        for (const s of this.out) {
+            if (s.start_s >= freeze) break;
+            frozen.push({ ...s, end_s: Math.min(s.end_s, freeze) });
+        }
         const ranges = finalTimeline(
             spans.map((s): SongRange => ({ startS: s.startS, endS: s.endS, songId: s.songId })),
-            smoothSinging(this.sing),
+            smoothSinging(this.sing.items),
             dur,
+            undefined,
+            this.sing.off,
+            from,
         );
         const bySpan = new Map<string, SongSpan>(spans.map((s) => [`${s.songId}@${s.startS}`, s]));
         const segments = ranges.map((r): Segment => {
@@ -176,7 +247,23 @@ export class Pipeline {
                 semitone: span?.semitone,
             };
         });
+        // Join the frozen part to the fresh one; a song cut by the window keeps its earlier start and position.
+        const all = frozen;
+        const fresh: Segment[] = [];
+        for (const seg of segments) {
+            if (seg.end_s <= freeze) continue;
+            if (seg.start_s >= freeze) fresh.push(seg);
+            else
+                // cut by the freeze point: same song, so the position moves with the start
+                fresh.push({ ...seg, start_s: freeze, songPos_s: seg.songPos_s === undefined ? undefined : round(seg.songPos_s + freeze - seg.start_s, 1) });
+        }
+        fresh.forEach((seg, i) => {
+            const last = all[all.length - 1];
+            if (i === 0 && last && last.label === seg.label && last.songId === seg.songId && Math.abs(last.end_s - seg.start_s) < 0.05) last.end_s = seg.end_s;
+            else all.push(seg);
+        });
+        this.out = all;
         const settledUntil = this.flushed ? dur : Math.max(0, HOP_S * this.chosen.length - SETTLE_MARGIN_S);
-        return { type: "timeline", segments, settledUntil, processed: dur, final: this.flushed };
+        return { type: "timeline", segments: all, settledUntil, processed: dur, final: this.flushed };
     }
 }

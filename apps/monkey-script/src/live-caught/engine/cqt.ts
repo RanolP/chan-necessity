@@ -10,6 +10,8 @@ export const FPS = 25;
 export const N_BINS = 144;
 const FMIN = 65.40639132514966;
 const BINS_PER_OCTAVE = 24;
+/** Columns dropped per trim at least (20 s). */
+const TRIM_BATCH_F = 20 * FPS;
 
 interface Band {
     start: number;
@@ -56,8 +58,11 @@ const window = new Float64Array(N_FFT).map((_, i) => 0.5 - 0.5 * Math.cos((2 * M
 
 /** Appends PCM and yields finished 144-bin columns, frame-major in one growing buffer. */
 export class CqtStream {
-    /** frame-major: column t occupies [t*144, (t+1)*144). */
+    /** frame-major: column t occupies [(t-base)*144, (t-base+1)*144); frames before `base` are dropped. */
     data = new Float32Array(N_BINS * 4096);
+    /** Absolute index of the first column held in `data`. */
+    base = 0;
+    /** Absolute number of columns produced so far. */
     frames = 0;
     private pcm = new Float32Array(SAMPLE_RATE * 8);
     private pcmStart = 0; // sample index of pcm[0]
@@ -72,10 +77,19 @@ export class CqtStream {
     }
 
     reset(): void {
+        this.base = 0;
         this.frames = 0;
         this.pcmStart = 0;
         this.pcmLen = 0;
         this.total = 0;
+    }
+
+    /** Drops the columns before absolute frame `keepFrom`, in batches so the copy is amortised. */
+    trim(keepFrom: number): void {
+        const drop = Math.min(keepFrom, this.frames) - this.base;
+        if (drop < TRIM_BATCH_F) return;
+        this.data.copyWithin(0, drop * N_BINS, (this.frames - this.base) * N_BINS);
+        this.base += drop;
     }
 
     /** Returns the number of columns that became available. */
@@ -114,12 +128,12 @@ export class CqtStream {
         }
         fft(re, im);
         for (let f = 0; f <= N_FFT / 2; f++) power[f] = re[f]! * re[f]! + im[f]! * im[f]!;
-        if ((this.frames + 1) * N_BINS > this.data.length) {
+        if ((this.frames - this.base + 1) * N_BINS > this.data.length) {
             const grown = new Float32Array(this.data.length * 2);
             grown.set(this.data);
             this.data = grown;
         }
-        const o = this.frames * N_BINS;
+        const o = (this.frames - this.base) * N_BINS;
         for (let b = 0; b < N_BINS; b++) {
             const { start, w } = bands[b]!;
             let acc = 0;

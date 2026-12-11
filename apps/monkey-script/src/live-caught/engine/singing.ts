@@ -75,9 +75,9 @@ function foldStates(input: Range[], minS: number): Range[] {
     return rs;
 }
 
-function fillGaps(rs: Range[], dur: number): Range[] {
+function fillGaps(rs: Range[], dur: number, from: number): Range[] {
     const out: Range[] = [];
-    let t = 0;
+    let t = from;
     for (const r of [...rs].sort((a, b) => a.start - b.start)) {
         if (r.start > t + 1e-6) out.push({ start: t, end: r.start, label: NOT_SINGING, song: false });
         out.push(r);
@@ -94,15 +94,23 @@ export interface SongRange {
 }
 
 /** Song segments, and elsewhere the singing state; states shorter than `minStateS` fold into their larger neighbour. */
-export function finalTimeline(songSegs: SongRange[], sung: boolean[], dur: number, minStateS = 10): Range[] {
+export function finalTimeline(
+    songSegs: SongRange[],
+    sung: boolean[],
+    dur: number,
+    minStateS = 10,
+    /** absolute index of `sung[0]` and the time the timeline starts at, for a rolling window */
+    firstIdx = 0,
+    from = 0,
+): Range[] {
     const songs: Range[] = [...songSegs]
         .sort((a, b) => a.startS - b.startS)
         .map((s) => ({ start: s.startS, end: Math.min(s.endS, dur), label: s.songId, song: true }));
     const states: Range[] = [];
     for (let i = 0; i < sung.length; i++) {
-        const a0 = i * HOP_S + STEP_SHIFT_S;
+        const a0 = (i + firstIdx) * HOP_S + STEP_SHIFT_S;
         const label = sung[i] ? UNKNOWN : NOT_SINGING;
-        const a = Math.max(0, a0);
+        const a = Math.max(from, a0);
         const b = Math.min(a0 + HOP_S, dur);
         if (b <= a) continue;
         let cur = a;
@@ -115,7 +123,7 @@ export function finalTimeline(songSegs: SongRange[], sung: boolean[], dur: numbe
     }
     let rs = mergeAdjacent([...songs, ...states].sort((a, b) => a.start - b.start));
     if (minStateS > 0) rs = foldStates(rs, minStateS);
-    return fillGaps(rs, dur);
+    return fillGaps(rs, dur, from);
 }
 
 export { SING_THRESHOLD };

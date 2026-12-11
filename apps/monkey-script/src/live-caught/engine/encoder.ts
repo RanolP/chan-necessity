@@ -23,9 +23,9 @@ export function shingleCount(frames: number): number {
     return frames < SHINGLE_F ? 0 : Math.floor((frames - SHINGLE_F) / HOP_F) + 1;
 }
 
-/** Shingle `k` of the frame-major CQT as a mean/variance-normalised [144,200] input. */
-export function shingleInput(cqt: Float32Array, k: number, out = new Float32Array(N_BINS * SHINGLE_F)): Float32Array {
-    const f0 = k * HOP_F;
+/** Shingle `k` of the frame-major CQT (its first column is absolute frame `base`) as a mean/variance-normalised [144,200] input. */
+export function shingleInput(cqt: Float32Array, k: number, out = new Float32Array(N_BINS * SHINGLE_F), base = 0): Float32Array {
+    const f0 = k * HOP_F - base;
     let sum = 0;
     for (let f = 0; f < SHINGLE_F; f++) {
         const base = (f0 + f) * N_BINS;

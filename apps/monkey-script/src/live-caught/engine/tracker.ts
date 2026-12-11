@@ -263,13 +263,20 @@ export class FinalizeCache {
         this.windows.clear();
         this.global.clear();
     }
+    /** Forgets entries whose window starts before CQT frame `minFrame`. */
+    prune(minFrame: number): void {
+        for (const k of this.windows.keys()) if (Number(k.slice(0, k.indexOf(":"))) < minFrame) this.windows.delete(k);
+        for (const k of this.global.keys()) if (Math.floor(Number(k.slice(k.indexOf(":") + 1)) / 1000) < minFrame) this.global.delete(k);
+    }
 }
 
 const CTX_F = 400;
 
 /**
  * Merge locked windows, walk each span backwards along its slope-1 diagonal, apply
- * hold hysteresis and snap the ends. Mutates `obs`; pass copies.
+ * hold hysteresis and snap the ends. Mutates `obs`; pass copies. `cqt` starts at absolute
+ * frame `cqtBase` and `obs` may start mid-stream: a span cut by the first observation keeps
+ * its song-relative `songPosS`, which comes from the observations' offsets.
  */
 export function finalizeSegments(
     obs: Observation[],
@@ -278,6 +285,7 @@ export function finalizeSegments(
     frames: number,
     cache: FinalizeCache,
     cfg: TrackerConfig = V060_CONFIG,
+    cqtBase = 0,
 ): SongSpan[] {
     const n = obs.length;
     const detected: boolean[] = [];
@@ -320,7 +328,7 @@ export function finalizeSegments(
         const len = Math.max(0, Math.min(CTX_F, frames - sf));
         const key = `${sf}:${len}`;
         let w = cache.windows.get(key);
-        if (!w) cache.windows.set(key, (w = extractMultisignal(cqt, frames, sf, CTX_F)));
+        if (!w) cache.windows.set(key, (w = extractMultisignal(cqt, frames, sf, CTX_F, cqtBase)));
         return [w, sf * 1000 + len];
     };
     const globalAlign = (q: Track, qKey: number, aid: number, r: Track): AlignmentScore => {

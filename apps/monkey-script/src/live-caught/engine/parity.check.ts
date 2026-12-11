@@ -1,4 +1,6 @@
-// Run: node src/live-caught/engine/parity.check.ts [dbDir] [pcm.f32] [model.onnx]
+// Run: node src/live-caught/engine/parity.check.ts [--horizon=60|inf] [dbDir] [pcm.f32] [model.onnx]
+// --horizon (or LC_HORIZON) sets the pipeline's rolling window in seconds; default inf = keep everything.
+// Also reports a "now" check: at every 2 s timeline emission, the song shown at the frontier vs the reference.
 // Needs engine-dev/live-caught/golden (scripts/reference_lcvt1.py) and a local copy of the lcvt1 DB.
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -8,12 +10,17 @@ import { type Encoded, type Encoder, createEncoder } from "./encoder.ts";
 import { Lcvt1Db } from "./lcvt1.ts";
 import { parseNpy, readNpz } from "./npz.ts";
 import { Pipeline } from "./pipeline.ts";
+import type { Segment } from "../protocol.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const G = join(root, "engine-dev/live-caught/golden");
-const dbDir = process.argv[2] ?? process.env.LC_DB;
-const pcmPath = process.argv[3] ?? join(G, "slice_2400_1500.f32");
-const modelPath = process.argv[4] ?? join(root, "engine-dev/live-caught/model/release_singing_uint8.onnx");
+const flags = process.argv.slice(2).filter((a) => a.startsWith("--"));
+const args = process.argv.slice(2).filter((a) => !a.startsWith("--"));
+const hz = (flags.find((a) => a.startsWith("--horizon="))?.slice(10) ?? process.env.LC_HORIZON ?? "inf").toLowerCase();
+const horizonS = hz === "inf" ? Infinity : Number(hz);
+const dbDir = args[0] ?? process.env.LC_DB;
+const pcmPath = args[1] ?? join(G, "slice_2400_1500.f32");
+const modelPath = args[2] ?? join(root, "engine-dev/live-caught/model/release_singing_uint8.onnx");
 if (!dbDir) throw new Error("pass the lcvt1 DB directory (or set LC_DB)");
 
 const bytes = (p: string) => new Uint8Array(readFileSync(p));
@@ -40,7 +47,9 @@ const encoder: Encoder = {
     },
 };
 
-const pipe = new Pipeline({ db, encoder, artists: new Map() });
+const pipe = new Pipeline({ db, encoder, artists: new Map(), horizonS });
+const emissions: { p: number; segs: Segment[] }[] = [];
+const tlMs: number[] = [];
 const hopMs: number[] = [];
 const t0 = performance.now();
 const HOP = 2 * SAMPLE_RATE;
@@ -48,6 +57,11 @@ for (let a = 0; a < pcm.length; a += HOP) {
     const t = performance.now();
     await pipe.push(pcm.subarray(a, Math.min(pcm.length, a + HOP)));
     hopMs.push(performance.now() - t);
+    const t1 = performance.now();
+    const emitted = await pipe.timeline();
+    tlMs.push(performance.now() - t1);
+    emissions.push({ p: emitted.processed, segs: emitted.segments });
+    if (process.env.LC_DUMP && [].includes(Math.round(emitted.processed))) console.log("EMIT", emitted.processed, JSON.stringify(emitted.segments.map((s) => [s.start_s, s.end_s, s.label.slice(0, 4)])));
 }
 await pipe.flush();
 const tl = await pipe.timeline();
@@ -89,6 +103,7 @@ const have = tl.segments.map((s) => ({ ...s, label: s.label === "song" ? s.songI
 let agree = 0;
 const N = Math.floor(dur * 10);
 for (let i = 0; i < N; i++) if (labelAt(want, i / 10 + 0.05) === labelAt(have, i / 10 + 0.05)) agree++;
+if (process.env.LC_DUMP) { for (const s of tl.segments) console.log(s.start_s, s.end_s, s.label, s.songId?.slice(0,8), s.songPos_s); for (const r of want) console.log("ref", r.start_s, r.end_s, r.label.slice(0,8)); }
 const ids = (xs: { label: string }[]) => xs.map((x) => x.label).filter((l) => l.length > 20);
 const idsOk = ids(want).join() === ids(have).join();
 
@@ -113,9 +128,57 @@ for (const s of tl.segments) {
     posRows.push(`${s.songId!.slice(0, 8)} ts=${s.songPos_s} ref=${exp.toFixed(1)}`);
 }
 
+// "Now" check: what the page would show at each emission vs the reference at that time.
+interface Now {
+    label: string;
+    pos: number | null;
+}
+const refRanges = want as { start_s: number; end_s: number; label: string }[];
+const refStart = refRanges.map((r) => {
+    const xs: number[] = [];
+    ref.steps.forEach((st: { t: number; c: number }, i: number) => {
+        const o = ref.per_ctx[i][String(st.c)];
+        if (st.t >= r.start_s && st.t < r.end_s && o.sid === r.label && o.tracked) xs.push(st.t - o.offset_s);
+    });
+    return xs.length ? median(xs) : null;
+});
+const recent = <T extends { label: string; end: number }>(xs: T[], p: number): T | undefined => {
+    for (let i = xs.length - 1; i >= 0; i--) if (xs[i]!.label !== "not_singing" && xs[i]!.end >= p - 10) return xs[i];
+    return undefined;
+};
+const nowRef = (p: number): Now => {
+    const rs = refRanges.map((r, i) => ({ ...r, i, end: Math.min(r.end_s, p) })).filter((r) => r.start_s < p);
+    const r = recent(rs, p);
+    if (!r) return { label: "none", pos: null };
+    const st = refStart[r.i];
+    return { label: r.label, pos: r.label.length > 20 && st !== null ? Math.max(0, p - st!) : null };
+};
+const nowGot = (p: number, segs: Segment[]): Now => {
+    const rs = segs.map((x) => ({ ...x, end: x.end_s }));
+    const r = recent(rs, p);
+    if (!r) return { label: "none", pos: null };
+    return r.label === "song" ? { label: r.songId!, pos: r.songPos_s! + (p - r.start_s) } : { label: r.label, pos: null };
+};
+let nowAgree = 0;
+let nowPosWorst = 0;
+let nowPosN = 0;
+const nowMiss: string[] = [];
+for (const e of emissions) {
+    const a = nowGot(e.p, e.segs);
+    const b = nowRef(e.p);
+    if (a.label === b.label) {
+        nowAgree++;
+        if (a.pos !== null && b.pos !== null) {
+            nowPosN++;
+            nowPosWorst = Math.max(nowPosWorst, Math.abs(a.pos - b.pos));
+        }
+    } else nowMiss.push(`${e.p.toFixed(0)}s got=${a.label.slice(0, 8)} ref=${b.label.slice(0, 8)}`);
+}
+
 hopMs.sort((a, b) => a - b);
 encMs.sort((a, b) => a - b);
 const q = (xs: number[], p: number) => xs[Math.min(xs.length - 1, Math.floor(xs.length * p))]!;
+console.log(`horizon             ${horizonS} s`);
 console.log(`slice ${dur.toFixed(0)} s, shingles ${got.length}, segments ${tl.segments.length}`);
 console.log(`cqt max|diff|        ${cqtMax.toExponential(2)}`);
 console.log(`embedding cosine min ${cosMin.toFixed(6)}`);
@@ -123,6 +186,9 @@ console.log(`singing max|dp|      ${pMax.toExponential(2)}`);
 console.log(`timeline agreement   ${((100 * agree) / N).toFixed(2)}% on a 0.1 s grid`);
 console.log(`song ids             ${idsOk ? "identical" : "DIFFER"}  ts=[${ids(have).map((s) => s.slice(0, 8))}] ref=[${ids(want).map((s) => s.slice(0, 8))}]`);
 console.log(`songPos_s worst diff ${posWorst.toFixed(2)} s  (${posRows.join("; ")})`);
+console.log(`now check           ${((100 * nowAgree) / emissions.length).toFixed(2)}% of ${emissions.length} emissions agree on the label; worst position error ${nowPosWorst.toFixed(2)} s over ${nowPosN} song emissions`);
+if (nowMiss.length) console.log(`now mismatches       ${nowMiss.length}: ${nowMiss.slice(0, 40).join("; ")}`);
+console.log(`timeline() per call  first10 median ${q(tlMs.slice(0, 10).sort((a, b) => a - b), 0.5).toFixed(1)} ms, last10 median ${q(tlMs.slice(-10).sort((a, b) => a - b), 0.5).toFixed(1)} ms`);
 console.log(`per 2 s hop          median ${q(hopMs, 0.5).toFixed(0)} ms, p95 ${q(hopMs, 0.95).toFixed(0)} ms, max ${hopMs[hopMs.length - 1]!.toFixed(0)} ms`);
 console.log(`encoder per shingle  median ${q(encMs, 0.5).toFixed(1)} ms, p95 ${q(encMs, 0.95).toFixed(1)} ms`);
 console.log(`total                ${(totalMs / 1000).toFixed(1)} s for ${dur.toFixed(0)} s of audio`);
