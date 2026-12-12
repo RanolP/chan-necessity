@@ -1,5 +1,5 @@
 // Messages between the page (index.ts) and the song detection worker
-// (worker/main.ts), which runs the live-caught v0.7.0 pipeline on the CPU:
+// (worker/main.ts), which runs the live-caught v0.7.2 pipeline on the CPU:
 // 16 kHz PCM -> log-CQT -> INT8 encoder + singing head (onnxruntime-web WASM)
 // -> Stage-1 retrieval -> Stage-2 alignment -> Stage-3 tracker -> timeline.
 //
@@ -12,7 +12,11 @@ import type { LogLevel } from "@logtape/logtape";
 export interface LoadMessage {
     type: "load";
     /** INT8 ONNX with outputs `embedding` [N,128] and `singing` [N]. */
-    model: ArrayBuffer;
+    model?: ArrayBuffer;
+    /** Instead of `model`: the encoder lives in the GPU worker, reached through this port (worker/gpu.ts). */
+    gpuPort?: MessagePort;
+    /** The GPU align worker (worker/align.ts): the lane only replays the tracker over its Stage-2 tables, and takes audio in bulk. */
+    alignPort?: MessagePort;
     /**
      * Base URL of the live-caught lcvt1 HTTP DB (manifest.json, s1_meta.bin,
      * leaf/stage-2 packs), e.g. https://ranolp.github.io/live-caught/db/.
@@ -38,6 +42,8 @@ export interface PcmMessage {
 /** Forget all audio and state, e.g. on seek or a new video. */
 export interface ResetMessage {
     type: "reset";
+    /** The worker now follows playback: drop the GPU aligner and the bulk audio buffering. */
+    live?: boolean;
 }
 /** No more audio will come; settle the tail and send a final timeline. */
 export interface FlushMessage {

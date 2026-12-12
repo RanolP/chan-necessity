@@ -106,6 +106,8 @@ export class Stage3Tracker {
     private pending: string | null = null;
     private readonly db: RefDb;
     private readonly cfg: TrackerConfig;
+    /** Precomputed candidate alignments (the GPU table); null falls back to the CPU `align`. */
+    lookup: ((a: number, coarse: number | null, radius: number) => AlignmentScore | null) | null = null;
 
     constructor(db: RefDb, cfg: TrackerConfig = V060_CONFIG) {
         this.db = db;
@@ -119,6 +121,11 @@ export class Stage3Tracker {
 
     get locked(): boolean {
         return this.active !== null;
+    }
+
+    /** The song the tracker follows, if any. */
+    get activeSong(): string | null {
+        return this.active?.songId ?? null;
     }
 
     step(tStart: number, endS: number, q: Track, stage1: Candidate[]): Observation {
@@ -152,7 +159,8 @@ export class Stage3Tracker {
                 for (const a of db.arrangements(u, aid)) {
                     const r = db.track(a);
                     if (!r) continue;
-                    const al = align(q, r, a === aid ? coarse : null, cfg.stage2SearchRadiusS);
+                    const c = a === aid ? coarse : null;
+                    const al = this.lookup?.(a, c, cfg.stage2SearchRadiusS) ?? align(q, r, c, cfg.stage2SearchRadiusS);
                     if (best === null || al.peakZ > best.peakZ) {
                         best = al;
                         bestAid = a;

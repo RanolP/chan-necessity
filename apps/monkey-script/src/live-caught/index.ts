@@ -1,5 +1,5 @@
 // Song detection ("곡 자동 인식"): which song the streamer is singing, live
-// and on VODs, with live-caught v0.7.0 running on the CPU in a worker. Off
+// and on VODs, with live-caught v0.7.2 running on the CPU in a worker. Off
 // by default (settings panel). Only observes: it reads the audio the page
 // already plays or the public HLS the player itself fetches, and never posts.
 //
@@ -23,17 +23,21 @@ import { cbAudio } from "../shared/audio.ts";
 import { getLogger } from "../shared/logtape.ts";
 import { toLogLevel } from "../shared/logtape.ts";
 import { cbSplit } from "../shared/split-context.ts";
-import { loadAssets, WASM_BASE } from "./assets.ts";
+import { loadAssets, WASM_BASE, type Assets } from "./assets.ts";
 import { createTap, type Tap } from "./live.ts";
 import type { FromWorker, LoadMessage, Segment, ToWorker } from "./protocol.ts";
 import { isEnabled, SETTING_EVENT } from "./setting.ts";
 import { createUi, segmentLabel } from "./ui.ts";
 import { shift, stitch, type LaneTimeline } from "./stitch.ts";
 import { planLanes, planVod, runVod, VodUnavailable, type VodPlan, type VodStats } from "./vod.ts";
-import { workerSource } from "./worker-source.ts";
+import { alignWorkerSource, gpuWorkerSource, workerSource } from "./worker-source.ts";
+import type { AlignIn, AlignOut } from "./worker/align.ts";
+import type { GpuIn, GpuOut } from "./worker/gpu.ts";
 
 const logger = getLogger(["live-caught"]);
 const KEY_LOG_LEVEL = "dev.logLevel";
+const KEY_LANES = "dev.lanes";
+const KEY_NO_GPU_ALIGN = "dev.noGpuAlign";
 
 /** Seconds of the chunk before a worker's own that it analyses too, so a song in progress is locked before the chunk starts. */
 const LEAD_S = 60;
@@ -55,6 +59,8 @@ interface Lane {
     needOrigin: boolean;
     processed: number;
     final: boolean;
+    /** The worker crashed or failed after it was ready: its stretch of the VOD is incomplete. */
+    failed: boolean;
 }
 
 type Route = { kind: "live" | "vod"; id: string };
@@ -65,6 +71,10 @@ interface Session {
     /** The first lane's worker: the one live (and the fallback) feeds. */
     worker: Worker | null;
     lanes: Lane[];
+    /** The VOD's GPU encoder worker, when its lanes use one. */
+    gpu: Worker | null;
+    /** The VOD's GPU alignment worker: lanes replay the tracker over its Stage-2 tables. */
+    align: Worker | null;
     ready: boolean;
     segments: Segment[];
     /** The lanes' timelines changed since `segments` was stitched. */
@@ -116,6 +126,13 @@ function routeOf(): Route | null {
     }
     const setStatus = (s: Session, text: string | null) => current === s && ui.status(text);
 
+    /** A lane that fails after it was ready will send no more: it counts as final so that the VOD run ends. */
+    function failLane(lane: Lane, onFinal: () => void) {
+        lane.failed = true;
+        lane.final = true;
+        onFinal();
+    }
+
     function onWorkerMessage(s: Session, lane: Lane, m: FromWorker, onReady: () => void, onError: (e: Error) => void, onFinal: () => void) {
         switch (m.type) {
             case "ready":
@@ -138,7 +155,8 @@ function routeOf(): Route | null {
                 break;
             case "error":
                 logger.error("worker error {message}", { message: m.message });
-                onError(new Error(m.message));
+                if (lane.ready) failLane(lane, onFinal);
+                else onError(new Error(m.message));
                 break;
             case "log":
                 logger[m.level](m.message, m.props ?? {});
@@ -147,25 +165,81 @@ function routeOf(): Route | null {
     }
 
     /** Starts one analysis worker; resolves when it has loaded the model and the DB. */
-    function spawnLane(s: Session, assets: { model: ArrayBuffer; dbBase: string; artistsUrl: string }, keepStart: number, keepEnd: number, onFinal: () => void): { lane: Lane; ready: Promise<void> } {
+    function spawnLane(s: Session, assets: Assets, gpuPort: MessagePort | null, alignPort: MessagePort | null, keepStart: number, keepEnd: number, onFinal: () => void): { lane: Lane; ready: Promise<void> } {
         const { signal } = s.abort;
         const url = URL.createObjectURL(new Blob([workerSource()], { type: "text/javascript" }));
         const worker = new Worker(url, { type: "module" });
         URL.revokeObjectURL(url);
-        const lane: Lane = { worker, ready: false, epoch: 0, tl: { origin: 0, keepStart, keepEnd, segments: [], frozen: [] }, needOrigin: true, processed: 0, final: false };
+        const lane: Lane = { worker, ready: false, epoch: 0, tl: { origin: 0, keepStart, keepEnd, segments: [], frozen: [] }, needOrigin: true, processed: 0, final: false, failed: false };
         const ready = new Promise<void>((resolve, reject) => {
             worker.onmessage = (ev: MessageEvent<FromWorker>) => onWorkerMessage(s, lane, ev.data, resolve, reject, onFinal);
-            worker.onerror = (ev) => reject(new Error(ev.message || "worker crashed"));
+            worker.onerror = (ev) => {
+                if (lane.ready) failLane(lane, onFinal);
+                else reject(new Error(ev.message || "worker crashed"));
+            };
         });
-        // every worker gets its own copy of the model
-        const load: LoadMessage = { type: "load", model: assets.model.slice(0), dbBase: assets.dbBase, artistsUrl: assets.artistsUrl, wasmBase: WASM_BASE, logLevel: toLogLevel(GM_getValue(KEY_LOG_LEVEL)) };
-        worker.postMessage(load satisfies ToWorker);
+        // a wasm lane gets its own copy of the model; a GPU lane gets a port to the GPU worker instead
+        const load: LoadMessage = { type: "load", ...(gpuPort ? { gpuPort } : { model: assets.model.slice(0) }), ...(alignPort ? { alignPort } : {}), dbBase: assets.dbBase, artistsUrl: assets.artistsUrl, wasmBase: WASM_BASE, logLevel: toLogLevel(GM_getValue(KEY_LOG_LEVEL)) };
+        worker.postMessage(load satisfies ToWorker, [...(gpuPort ? [gpuPort] : []), ...(alignPort ? [alignPort] : [])]);
         void signal;
         return { lane, ready };
     }
 
+    /** Whether this browser can run the fp16 model on WebGPU (an adapter with shader-f16). */
+    async function gpuUsable(): Promise<boolean> {
+        try {
+            const adapter = await navigator.gpu?.requestAdapter();
+            return !!adapter && adapter.features.has("shader-f16");
+        } catch {
+            return false;
+        }
+    }
+
+    /** Starts the GPU encoder worker; resolves when its session exists. */
+    function startGpuWorker(s: Session, model: ArrayBuffer): Promise<void> {
+        const url = URL.createObjectURL(new Blob([gpuWorkerSource()], { type: "text/javascript" }));
+        const worker = new Worker(url, { type: "module" });
+        URL.revokeObjectURL(url);
+        s.gpu = worker;
+        return new Promise<void>((resolve, reject) => {
+            worker.onmessage = (ev: MessageEvent<GpuOut>) => {
+                if (ev.data.type === "ready") {
+                    logger.info("gpu encoder ready on {adapter}", { adapter: ev.data.adapter });
+                    resolve();
+                } else reject(new Error(ev.data.message));
+            };
+            worker.onerror = (ev) => reject(new Error(ev.message || "gpu worker crashed"));
+            worker.postMessage({ type: "init", model, wasmBase: WASM_BASE } satisfies GpuIn, [model]);
+        });
+    }
+
+    /** Starts the GPU alignment worker; resolves when its device and the DB are ready. */
+    function startAlignWorker(s: Session, dbBase: string): Promise<void> {
+        const url = URL.createObjectURL(new Blob([alignWorkerSource()], { type: "text/javascript" }));
+        const worker = new Worker(url, { type: "module" });
+        URL.revokeObjectURL(url);
+        s.align = worker;
+        return new Promise<void>((resolve, reject) => {
+            worker.onmessage = (ev: MessageEvent<AlignOut>) => {
+                const m = ev.data;
+                if (m.type === "ready") {
+                    logger.info("gpu aligner ready on {adapter} ({limits})", { adapter: m.adapter, limits: m.limits });
+                    resolve();
+                } else {
+                    // after ready the worker answers each request itself (an error reply makes the lane align on the CPU)
+                    logger.warn("gpu aligner failed {message}", { message: m.message });
+                    reject(new Error(m.message));
+                }
+            };
+            worker.onerror = (ev) => reject(new Error(ev.message || "align worker crashed"));
+            worker.postMessage({ type: "init", dbBase } satisfies AlignIn);
+        });
+    }
+
     /** How many workers a recording of `duration` seconds gets. */
     function laneCount(duration: number): number {
+        const forced = Number(GM_getValue(KEY_LANES));
+        if (Number.isInteger(forced) && forced > 0) return forced;
         const cores = Math.max(1, (navigator.hardwareConcurrency || 4) - 2);
         const need = Math.ceil(duration / (TARGET_S * ASSUMED_SPEED));
         return Math.max(1, Math.min(cores, MAX_LANES, need, Math.floor(duration / MIN_CHUNK_S)));
@@ -187,10 +261,13 @@ function routeOf(): Route | null {
                       },
                   )
                 : Promise.resolve(null);
-        const result = await loadAssets((name, loaded, total) => {
+        const progress = (name: string, loaded: number, total: number) => {
             const mb = (n: number) => (n / 1048576).toFixed(n > 1048576 * 10 ? 0 : 1);
             setStatus(s, total ? `곡 인식 자료 받는 중 (${name} ${mb(loaded)}/${mb(total)}MB)` : `곡 인식 자료 받는 중 (${name} ${mb(loaded)}MB)`);
-        }, signal);
+        };
+        // a VOD's encoder runs on the GPU when the browser has one; live (and everything else) on wasm
+        let onGpu = s.route.kind === "vod" && (await gpuUsable());
+        let result = await loadAssets(progress, signal, onGpu);
         if (signal.aborted) return;
         if ("error" in result) {
             setStatus(s, result.modelMissing ? "곡 인식 모델을 아직 받을 수 없습니다" : "곡 인식 자료를 받지 못했습니다");
@@ -200,18 +277,74 @@ function routeOf(): Route | null {
         const outcome = await planned;
         if (signal.aborted) return;
         const plan = outcome && "plan" in outcome ? outcome.plan : null;
+        // the GPU only serves a whole-VOD run; playback-following analysis needs the wasm model
+        const needWasmModel = async (): Promise<boolean> => {
+            result = await loadAssets(progress, signal, false);
+            if (signal.aborted) return false;
+            if ("error" in result) {
+                setStatus(s, result.modelMissing ? "곡 인식 모델을 아직 받을 수 없습니다" : "곡 인식 자료를 받지 못했습니다");
+                logger.warn("assets unavailable {error}", { error: result.error });
+                return false;
+            }
+            return true;
+        };
+        if (onGpu && !plan) {
+            onGpu = false;
+            if (!(await needWasmModel())) return;
+        }
         const ranges = plan ? planLanes(plan, laneCount(plan.duration), LEAD_S) : null;
         setStatus(s, "곡 인식 엔진 시작 중");
         let finals!: () => void;
         const allFinal = new Promise<void>((r) => (finals = r));
         const onFinal = () => s.lanes.every((l) => l.final) && finals();
-        const spawned = (ranges ?? [null]).map((r) =>
-            spawnLane(s, result.assets, r && plan ? plan.units[r.keepFrom].start : 0, r && plan ? (r.to >= plan.units.length ? Infinity : plan.units[r.to].start) : Infinity, onFinal),
-        );
-        s.lanes = spawned.map((x) => x.lane);
-        s.worker = s.lanes[0].worker;
+        const launch = async (assets: Assets, gpuModel: ArrayBuffer | null): Promise<void> => {
+            const gpuReady = gpuModel ? startGpuWorker(s, gpuModel) : null;
+            // the lanes replay the tracker over GPU alignment tables; without them they align on the CPU
+            if (gpuModel && plan && !GM_getValue(KEY_NO_GPU_ALIGN)) {
+                await startAlignWorker(s, assets.dbBase).catch((error) => {
+                    logger.warn("gpu aligner unavailable, lanes align on the CPU {error}", { error });
+                    s.align?.terminate();
+                    s.align = null;
+                });
+            }
+            const spawned = (ranges ?? [null]).map((r) => {
+                let port: MessagePort | null = null;
+                if (s.gpu) {
+                    const ch = new MessageChannel();
+                    s.gpu.postMessage({ type: "port", port: ch.port1 } satisfies GpuIn, [ch.port1]);
+                    port = ch.port2;
+                }
+                let alignPort: MessagePort | null = null;
+                if (s.align) {
+                    const ch = new MessageChannel();
+                    s.align.postMessage({ type: "port", port: ch.port1 } satisfies AlignIn, [ch.port1]);
+                    alignPort = ch.port2;
+                }
+                return spawnLane(s, assets, port, alignPort, r && plan ? plan.units[r.keepFrom].start : 0, r && plan ? (r.to >= plan.units.length ? Infinity : plan.units[r.to].start) : Infinity, onFinal);
+            });
+            s.lanes = spawned.map((x) => x.lane);
+            s.worker = s.lanes[0].worker;
+            await Promise.race([
+                Promise.all([...spawned.map((x) => x.ready), gpuReady]),
+                new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true })),
+            ]);
+        };
         try {
-            await Promise.race([Promise.all(spawned.map((x) => x.ready)), new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true }))]);
+            try {
+                await launch(result.assets, onGpu ? result.assets.model : null);
+            } catch (error) {
+                if (signal.aborted || !onGpu) throw error;
+                // no usable GPU after all: every lane runs the wasm encoder
+                logger.warn("gpu encoder unavailable, lanes run wasm {error}", { error });
+                for (const l of s.lanes) l.worker.terminate();
+                s.gpu?.terminate();
+                s.gpu = null;
+                s.align?.terminate();
+                s.align = null;
+                onGpu = false;
+                if (!(await needWasmModel())) return;
+                await launch(result.assets, null);
+            }
         } catch (error) {
             if (signal.aborted) return;
             setStatus(s, "곡 인식 엔진을 시작하지 못했습니다");
@@ -224,6 +357,23 @@ function routeOf(): Route | null {
             const fallback = await vodFull(s, plan, ranges, allFinal);
             if (fallback === null || signal.aborted) return;
             s.note = fallback;
+            if (onGpu) {
+                // the GPU lanes have no wasm model, and following playback needs one: lane 0 starts over on wasm
+                for (const l of s.lanes) l.worker.terminate();
+                s.lanes = [];
+                if (!(await needWasmModel())) return;
+                const sp = spawnLane(s, result.assets, null, null, 0, Infinity, onFinal);
+                s.lanes = [sp.lane];
+                s.worker = sp.lane.worker;
+                try {
+                    await sp.ready;
+                } catch (error) {
+                    if (signal.aborted) return;
+                    setStatus(s, "곡 인식 엔진을 시작하지 못했습니다");
+                    logger.error("worker failed to load {error}", { error });
+                    return;
+                }
+            }
         } else if (outcome && "reason" in outcome) s.note = outcome.reason;
         followPlayback(s);
     }
@@ -261,7 +411,8 @@ function routeOf(): Route | null {
                         post(s, { type: "reset" }, [], lane);
                     },
                     flush: () => post(s, { type: "flush" }, [], lane),
-                    processed: () => lane.processed,
+                    // a failed lane sends nothing more: it must not hold the page's read-ahead back
+                    processed: () => (lane.failed ? Infinity : lane.processed),
                     progress: (sec) => {
                         done[i] = Math.max(0, Math.min(own[i], sec - plan.units[ranges[i].keepFrom].start));
                         const now = performance.now();
@@ -276,15 +427,32 @@ function routeOf(): Route | null {
             if (signal.aborted) return null;
             logger.error("vod run failed {error}", { error });
             dropExtraLanes(s);
+            releaseGpu(s);
             return error instanceof Error ? error.message : String(error);
         }
         setStatus(s, `분석 마무리 중 (${total}분)`);
         await Promise.race([allFinal, new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(signal.reason), { once: true }))]).catch(() => {});
         if (signal.aborted) return null;
+        // the lanes are final: the GPU workers (and their memory pool) are no longer needed
+        releaseGpu(s);
+        if (s.lanes.some((l) => l.failed)) {
+            logger.error("a lane failed, the VOD is incomplete");
+            dropExtraLanes(s);
+            return "분석 중 오류";
+        }
         render(s);
         setStatus(s, null);
         window.dispatchEvent(new CustomEvent("cb-live-caught-vod-done", { detail: { ...stats, lanes: ranges.length, sinceStartMs: Math.round(performance.now() - s.startedAt) } }));
         return null;
+    }
+
+    /** Ends the GPU encoder and align workers, which frees the align worker's reference pool. */
+    function releaseGpu(s: Session) {
+        if (s.gpu || s.align) logger.info("gpu workers released");
+        s.gpu?.terminate();
+        s.gpu = null;
+        s.align?.terminate();
+        s.align = null;
     }
 
     // Playback-following (live, the fallback) feeds one worker.
@@ -324,7 +492,7 @@ function routeOf(): Route | null {
             lane.tl.keepStart = 0;
             lane.tl.keepEnd = Infinity;
             s.stale = false;
-            post(s, { type: "reset" });
+            post(s, { type: "reset", live: true });
             tap.reset(s.captured);
             render(s);
         };
@@ -355,6 +523,8 @@ function routeOf(): Route | null {
         s.abort.abort();
         for (const l of s.lanes) l.worker.terminate();
         s.worker?.terminate();
+        s.gpu?.terminate();
+        s.align?.terminate();
         s.tap?.stop();
         for (const d of s.detach) d();
         ui.clear();
@@ -367,7 +537,7 @@ function routeOf(): Route | null {
         if (current?.key === key) return;
         stop();
         if (!route || !key) return;
-        const s: Session = { key, route, abort: new AbortController(), worker: null, lanes: [], ready: false, stale: false, startedAt: performance.now(), segments: [], processed: 0, tap: null, captured: 0, duration: 0, note: null, detach: [] };
+        const s: Session = { key, route, abort: new AbortController(), worker: null, lanes: [], ready: false, stale: false, startedAt: performance.now(), segments: [], processed: 0, tap: null, captured: 0, duration: 0, note: null, detach: [], gpu: null, align: null };
         current = s;
         ui.start();
         // The position in the song moves on its own between timelines.

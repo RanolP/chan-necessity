@@ -18,7 +18,7 @@ export const ZERO_ALIGN: AlignmentScore = { combinedScore: 0, peakZ: 0, offsetS:
 const SHIFTS = 12;
 const SHIFT0 = -6;
 
-function window(tq: number, tr: number, coarse: number | null, radius: number): [number, number] {
+export function alignWindow(tq: number, tr: number, coarse: number | null, radius: number): [number, number] {
     if (coarse !== null) {
         const c = rint(coarse * TRACK_FPS);
         const rad = rint(radius * TRACK_FPS);
@@ -301,7 +301,7 @@ export function align(q: Track, r: Track, coarse: number | null, radius: number)
     const tq = q.t;
     const tr = r.t;
     if (tr < tq + 2) return ZERO_ALIGN;
-    const [lo, hi] = window(tq, tr, coarse, radius);
+    const [lo, hi] = alignWindow(tq, tr, coarse, radius);
     const l = hi - lo + 1;
     const nfft = Math.max(2, nextPow2(hi - lo + tq));
     const qs = qSpec(q, nfft);

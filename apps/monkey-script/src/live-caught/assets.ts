@@ -1,5 +1,5 @@
 // What song detection needs:
-//   - the INT8 ONNX encoder from the RanolP/live-caught v0.7.0 release
+//   - the INT8 ONNX encoder from the RanolP/live-caught v0.7.2 release (the fp16 file for a VOD on WebGPU)
 //     (~1.4 MB), fetched here and kept in Cache Storage. GitHub release
 //     downloads redirect to a host without CORS headers, so it goes through
 //     GM_xmlhttpRequest (@connect hosts);
@@ -9,9 +9,13 @@ import { getLogger } from "../shared/logtape.ts";
 
 const logger = getLogger(["live-caught", "assets"]);
 
-export const MODEL_URL = "https://github.com/RanolP/live-caught/releases/download/v0.7.0/cqt_resnet_p_db_only_8s_v0.6.0_singing_uint8.onnx";
+const RELEASE = "https://github.com/RanolP/live-caught/releases/download/v0.7.2/";
+/** What the wasm lanes run (live, and a VOD without WebGPU). */
+export const MODEL_URL = RELEASE + "cqt_resnet_p_db_only_8s_v0.7.2_singing_uint8.onnx";
+/** What the VOD's GPU encoder runs (dynamic batch). */
+export const GPU_MODEL_URL = RELEASE + "cqt_resnet_p_db_only_8s_v0.7.2_singing_fp16.onnx";
 export const DB_BASE = "https://ranolp.github.io/live-caught/db/";
-export const ARTISTS_URL = "https://raw.githubusercontent.com/RanolP/live-caught/v0.7.0/catalog/artists.jsonl";
+export const ARTISTS_URL = "https://raw.githubusercontent.com/RanolP/live-caught/v0.7.2/catalog/artists.jsonl";
 export const WASM_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
 const CACHE = "chan-necessity-live-caught-v2";
 const MODEL_TIMEOUT_MS = 120_000;
@@ -43,7 +47,8 @@ function gmGet(url: string, timeout: number, signal: AbortSignal, onProgress?: (
         }, { once: true });
     });
 }
-export async function loadAssets(onProgress: AssetProgress, signal: AbortSignal): Promise<AssetResult> {
+export async function loadAssets(onProgress: AssetProgress, signal: AbortSignal, gpu = false): Promise<AssetResult> {
+    const MODEL_URL_ = gpu ? GPU_MODEL_URL : MODEL_URL;
     let cache: Cache | null = null;
     try {
         cache = await caches.open(CACHE);
@@ -51,16 +56,16 @@ export async function loadAssets(onProgress: AssetProgress, signal: AbortSignal)
         logger.warn("cache storage unavailable, the model is fetched every load {error}", { error });
     }
     try {
-        let model = await (await cache?.match(MODEL_URL))?.arrayBuffer();
+        let model = await (await cache?.match(MODEL_URL_))?.arrayBuffer();
         if (!model) {
             onProgress("모델", 0, 0);
-            model = await gmGet(MODEL_URL, MODEL_TIMEOUT_MS, signal, (loaded, total) => onProgress("모델", loaded, total));
-            await cache?.put(MODEL_URL, new Response(model.slice(0))).catch((error) => logger.warn("could not cache the model {error}", { error }));
+            model = await gmGet(MODEL_URL_, MODEL_TIMEOUT_MS, signal, (loaded, total) => onProgress("모델", loaded, total));
+            await cache?.put(MODEL_URL_, new Response(model.slice(0))).catch((error) => logger.warn("could not cache the model {error}", { error }));
         }
         return { assets: { model, dbBase: DB_BASE, artistsUrl: ARTISTS_URL } };
     } catch (error) {
         if (signal.aborted) throw error;
         logger.warn("model not available {error}", { error });
-        return { error: `${MODEL_URL}: ${error instanceof Error ? error.message : String(error)}`, modelMissing: true };
+        return { error: `${MODEL_URL_}: ${error instanceof Error ? error.message : String(error)}`, modelMissing: true };
     }
 }

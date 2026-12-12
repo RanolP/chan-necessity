@@ -11,7 +11,10 @@ import { CqtStream, N_BINS, SAMPLE_RATE } from "./cqt.ts";
 import { type Encoded, type Encoder, createEncoder } from "./encoder.ts";
 import { Lcvt1Db } from "./lcvt1.ts";
 import { parseNpy, readNpz } from "./npz.ts";
+import { type Aligner } from "./gpu-align.ts";
 import { Pipeline } from "./pipeline.ts";
+import { TRACK_FPS } from "./signals.ts";
+import { align } from "./stage2.ts";
 import type { Segment } from "../protocol.ts";
 import { stitch } from "../stitch.ts";
 
@@ -44,6 +47,11 @@ const inner = await createEncoder(bytes(modelPath));
 const got: Encoded[] = [];
 const encMs: number[] = [];
 const encoder: Encoder = {
+    async encodeMany(xs) {
+        const out: Encoded[] = [];
+        for (const x of xs) out.push(await this.encode(x));
+        return out;
+    },
     async encode(x) {
         const t = performance.now();
         const e = await inner.encode(x);
@@ -276,6 +284,61 @@ if (chunks > 1) {
     if (process.env.LC_DUMP) for (const x of st) console.log("chunked", x.start_s, x.end_s, x.label, x.songId?.slice(0, 8), x.songPos_s);
     if (cids.join() !== ids(want).join() || (100 * ag) / N < 99) {
         console.log("CHUNKED PARITY FAIL");
+        process.exitCode = 1;
+    }
+}
+// Bulk mode (the GPU-aligner lanes' path): the same audio through hop-by-hop `push` and through `pushBulk` with an
+// aligner that answers from the CPU `align` must give the same timeline after every hop; and an aligner that fails
+// mid-run must still end in the same final timeline (the pipeline drops it and aligns on the CPU).
+{
+    const part = pcm.subarray(0, Math.min(pcm.length, 240 * SAMPLE_RATE));
+    const cpuAligner = (failFrom: number): { aligner: Aligner; requests: () => number } => {
+        let n = 0;
+        return {
+            requests: () => n,
+            aligner: {
+                async align(queries, jobs) {
+                    if (n++ >= failFrom) throw new Error("stub aligner failure");
+                    const res = new Float32Array(jobs.length * 4).fill(NaN);
+                    jobs.forEach((j, i) => {
+                        const r = db.track(j.aid);
+                        if (!r) return;
+                        const a = align(queries[j.q]!, r, j.coarse, j.radius);
+                        res.set([a.combinedScore, a.peakZ, a.offsetS * TRACK_FPS, a.semitone], 4 * i);
+                    });
+                    return res;
+                },
+            },
+        };
+    };
+    const fresh = async (aligner?: Aligner, onAlignerError?: (e: unknown) => void) => new Pipeline({ db: await openDb(), encoder: inner, artists: new Map(), horizonS, aligner, onAlignerError });
+    const hopRun = await fresh();
+    const hopTls: string[] = [];
+    for (let a = 0; a < part.length; a += HOP) {
+        await hopRun.push(part.subarray(a, Math.min(part.length, a + HOP)));
+        hopTls.push(JSON.stringify((await hopRun.timeline()).segments));
+    }
+    await hopRun.flush();
+    const hopFinal = JSON.stringify((await hopRun.timeline()).segments);
+    const bulkRun = async (failFrom: number) => {
+        const stub = cpuAligner(failFrom);
+        let failed = 0;
+        const p = await fresh(stub.aligner, () => failed++);
+        const tls: string[] = [];
+        for (let a = 0; a < part.length; a += 30 * SAMPLE_RATE) await p.pushBulk(part.subarray(a, Math.min(part.length, a + 30 * SAMPLE_RATE)), async () => void tls.push(JSON.stringify((await p.timeline()).segments)));
+        await p.flush();
+        return { tls, final: JSON.stringify((await p.timeline()).segments), requests: stub.requests(), failed };
+    };
+    const bulk = await bulkRun(Infinity);
+    let diff = 0;
+    for (let i = 0; i < hopTls.length; i++) if (hopTls[i] !== bulk.tls[i]) diff++;
+    const bulkOk = bulk.tls.length === hopTls.length && diff === 0 && bulk.final === hopFinal && bulk.requests > 0;
+    console.log(`bulk vs hop-by-hop   ${bulkOk ? "identical" : "DIFFER"}: ${bulk.tls.length}/${hopTls.length} per-hop timelines, ${diff} differ, ${bulk.requests} aligner requests`);
+    const bad = await bulkRun(Math.max(0, bulk.requests - 1));
+    const badOk = bad.failed === 1 && bad.final === hopFinal;
+    console.log(`aligner fails last   ${badOk ? "final timeline identical" : "DIFFERS"}: ${bad.failed} failure(s) reported, final timeline ${bad.final === hopFinal ? "equals" : "differs from"} the hop-by-hop one`);
+    if (!bulkOk || !badOk) {
+        console.log("BULK PARITY FAIL");
         process.exitCode = 1;
     }
 }

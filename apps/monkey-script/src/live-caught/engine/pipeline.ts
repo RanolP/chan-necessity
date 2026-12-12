@@ -1,12 +1,14 @@
 // Streaming orchestration of the live-caught v0.7.0 pipeline: PCM -> CQT -> shingles ->
 // encoder -> Stage-1 -> three context trackers (8/16/24 s) -> finalize -> timeline.
 import type { Segment, TimelineMessage } from "../protocol.ts";
-import { CqtStream, SAMPLE_RATE, FPS } from "./cqt.ts";
-import { type Encoder, EMB_DIM, HOP_F, shingleCount, shingleInput } from "./encoder.ts";
+import { CqtStream, N_BINS, SAMPLE_RATE, FPS } from "./cqt.ts";
+import { type Encoder, EMB_DIM, HOP_F, SHINGLE_F, shingleCount, shingleInput } from "./encoder.ts";
+import { type AlignJob, type Aligner, scoreAt } from "./gpu-align.ts";
+import type { AlignmentScore } from "./stage2.ts";
 import { type Lcvt1Db, SONG_AID_STRIDE, displayArtist, displayTitle } from "./lcvt1.ts";
 import { FeatureStore } from "./features.ts";
 import { NOT_SINGING, type Piece, UNKNOWN, refineBatch } from "./refine.ts";
-import { extractMultisignal } from "./signals.ts";
+import { type Track, extractMultisignal } from "./signals.ts";
 import { finalTimeline, smoothSinging, type SongRange } from "./singing.ts";
 import {
     type Candidate,
@@ -26,6 +28,8 @@ const CTX = [
     [24, 9],
 ] as const;
 const HOP_S = 2;
+/** Most shingles handed to the encoder in one call. */
+const ENCODE_BATCH = 64;
 /** Audio before the all-contexts frontier that a later step may still change. */
 const SETTLE_MARGIN_S = 10;
 /** Seconds of compact per-frame features (not raw CQT) kept for boundary refinement; a song is at most about 10 minutes. */
@@ -74,7 +78,14 @@ export interface PipelineOptions {
     artists: Map<string, string>;
     /** Seconds of recent audio whose state is kept; Infinity keeps everything. Default ${HORIZON_S}. */
     horizonS?: number;
+    /** Computes the candidate alignments of a chunk of steps in one go (the GPU); the CPU only replays the tracker over the table. */
+    aligner?: Aligner;
+    /** Called when the aligner fails and the pipeline continues with CPU alignments. */
+    onAlignerError?: (error: unknown) => void;
 }
+
+/** Tracker steps whose candidate alignments are asked for together. */
+const CHUNK = 16;
 
 export class Pipeline {
     private readonly db: Lcvt1Db;
@@ -95,9 +106,19 @@ export class Pipeline {
     private out: Segment[] = [];
     private cache = new FinalizeCache();
     private flushed = false;
-    private input = new Float32Array(144 * 200);
+    /** What a hop-by-hop run would have seen of the audio at the hop being replayed (bulk mode). */
+    private view: { samples: number; frames: number } | null = null;
+    /** Steps of each context a hop-by-hop run would have finished by now; the rest are computed ahead. */
+    private vis: number[] = CTX.map(() => Infinity);
+    /** Singing probabilities encoded ahead of their hop. */
+    private singAhead: number[] = [];
+    /** Null: every alignment runs on the CPU. */
+    aligner: Aligner | null;
+    private readonly onAlignerError: ((error: unknown) => void) | undefined;
 
     constructor(opts: PipelineOptions) {
+        this.aligner = opts.aligner ?? null;
+        this.onAlignerError = opts.onAlignerError;
         this.db = opts.db;
         this.encoder = opts.encoder;
         this.artists = opts.artists;
@@ -116,7 +137,11 @@ export class Pipeline {
 
     /** Seconds of audio received so far. */
     get processed(): number {
-        return this.cqt.samples / SAMPLE_RATE;
+        return (this.view?.samples ?? this.cqt.samples) / SAMPLE_RATE;
+    }
+
+    private visLen(k: number): number {
+        return Math.min(this.stepped[k]!.length, this.vis[k]!);
     }
 
     reset(): void {
@@ -132,6 +157,47 @@ export class Pipeline {
         this.features.reset();
         this.cache.clear();
         this.flushed = false;
+        this.view = null;
+        this.vis = CTX.map(() => Infinity);
+        this.singAhead = [];
+    }
+
+    /**
+     * Feeds a long piece of PCM: the CQT, the encoder and the tracker steps (whose alignments the aligner computes
+     * in chunks) run ahead over all of it, then the hops are replayed one by one, each followed by `onHop` (the
+     * timeline), so the reported timelines are those of a hop-by-hop run.
+     */
+    async pushBulk(pcm: Float32Array, onHop: () => Promise<void>): Promise<void> {
+        const hop = HOP_S * SAMPLE_RATE;
+        const marks: { samples: number; frames: number }[] = [];
+        for (let at = 0; at < pcm.length; at += hop) {
+            this.cqt.push(pcm.subarray(at, at + hop));
+            marks.push({ samples: this.cqt.samples, frames: this.cqt.frames });
+        }
+        await this.encodeNew((e) => {
+            this.embs.push(e.emb);
+            this.singAhead.push(e.p);
+        });
+        const n = shingleCount(this.cqt.frames);
+        for (let k = 0; k < CTX.length; k++) {
+            const [c, M] = CTX[k]!;
+            await this.stepChunked(k, c, M, n, n - M + 1);
+        }
+        try {
+            for (const m of marks) {
+                this.view = m;
+                this.features.push(this.cqt.data, this.cqt.base, m.frames);
+                const nh = shingleCount(m.frames);
+                while (this.sing.length < nh && this.singAhead.length) this.sing.push(this.singAhead.shift()!);
+                CTX.forEach(([, M], k) => (this.vis[k] = Math.max(0, nh - M + 1)));
+                this.pickNew();
+                this.trim();
+                await onHop();
+            }
+        } finally {
+            this.view = null;
+            this.vis = CTX.map(() => Infinity);
+        }
     }
 
     /** Feeds PCM and advances every step whose window is complete. */
@@ -149,30 +215,47 @@ export class Pipeline {
     private async advance(end: boolean): Promise<void> {
         this.features.push(this.cqt.data, this.cqt.base, this.cqt.frames);
         const n = shingleCount(this.cqt.frames);
-        while (this.embs.length < n) {
-            const k = this.embs.length;
-            const e = await this.encoder.encode(shingleInput(this.cqt.data, k, this.input, this.cqt.base));
-            if (e.emb.length !== EMB_DIM) throw new Error(`encoder returned ${e.emb.length} dims`);
+        await this.encodeNew((e) => {
             this.embs.push(e.emb);
             this.sing.push(e.p);
-        }
+        });
         for (let k = 0; k < CTX.length; k++) {
             const [c, M] = CTX[k]!;
             const st = this.stepped[k]!;
-            for (let i = st.length; end ? i < n : i + M - 1 < n; i++) st.push(await this.step(k, i, c, M, n));
+            if (this.aligner) await this.stepChunked(k, c, M, n, end ? n : n - M + 1);
+            else for (let i = st.length; end ? i < n : i + M - 1 < n; i++) st.push(await this.step(k, i, c, M, n));
         }
-        const all = Math.min(...this.stepped.map((s) => s.length));
+        this.pickNew();
+        this.trim();
+    }
+
+    /** Every shingle this push completed goes to the encoder together. */
+    private async encodeNew(sink: (e: { emb: Float32Array; p: number }) => void): Promise<void> {
+        const n = shingleCount(this.cqt.frames);
+        let have = this.embs.length;
+        while (have < n) {
+            const inputs: Float32Array[] = [];
+            for (let k = have; k < Math.min(n, have + ENCODE_BATCH); k++) inputs.push(shingleInput(this.cqt.data, k, new Float32Array(N_BINS * SHINGLE_F), this.cqt.base));
+            for (const e of await this.encoder.encodeMany(inputs)) {
+                if (e.emb.length !== EMB_DIM) throw new Error(`encoder returned ${e.emb.length} dims`);
+                sink(e);
+                have++;
+            }
+        }
+    }
+
+    private pickNew(): void {
+        const all = Math.min(...CTX.map((_, k) => this.visLen(k)));
         while (this.chosen.length < all) {
             const i = this.chosen.length;
             this.chosen.push(structuredClone(this.pick(i)));
         }
-        this.trim();
     }
 
     /** Drops everything older than the horizon behind the newest processed time. */
     private trim(): void {
         if (!Number.isFinite(this.horizonS)) return;
-        const floor = Math.min(...this.stepped.map((s) => s.length)) - 1;
+        const floor = Math.min(...CTX.map((_, k) => this.visLen(k))) - 1;
         const cut = Math.min(Math.floor((this.processed - this.horizonS) / HOP_S), floor, this.embs.length);
         if (cut <= 0) return;
         this.embs.trimTo(cut);
@@ -190,6 +273,70 @@ export class Pipeline {
             if (s?.locked) return s.o;
         }
         return this.stepped[CTX.length - 1]!.get(i)!.o;
+    }
+
+    /** The steps of context `k` up to `limit`, with their candidate alignments computed in chunks by the aligner. */
+    private async stepChunked(k: number, c: number, M: number, n: number, limit: number): Promise<void> {
+        const st = this.stepped[k]!;
+        const tr = this.trackers[k]!;
+        const radius = V060_CONFIG.stage2SearchRadiusS;
+        while (st.length < limit) {
+            const i0 = st.length;
+            const i1 = Math.min(limit, i0 + CHUNK);
+            const pre: { i: number; want: number[]; hits: ReturnType<Lcvt1Db["searchStage1"]>; q: Track }[] = [];
+            const songs = new Set<number>();
+            for (let i = i0; i < i1; i++) {
+                const hits = this.db.searchStage1(i, this.embs.slice(i, Math.min(i + M, n)));
+                const want = hits.map((h) => h.songIdx);
+                want.forEach((x) => songs.add(x));
+                pre.push({ i, want, hits, q: extractMultisignal(this.cqt.data, this.cqt.frames, i * HOP_F, c * FPS, this.cqt.base) });
+            }
+            await this.db.ensureSongs(songs);
+            const followed = tr.activeSong;
+            const jobs: AlignJob[] = [];
+            const owner: number[] = [];
+            const keys: string[] = [];
+            const cands = pre.map((p, qi): Candidate[] => {
+                const out: Candidate[] = [];
+                for (const h of p.hits) {
+                    const w = this.db.work(h.songIdx);
+                    if (!w) continue;
+                    const aid = h.songIdx * SONG_AID_STRIDE + h.arrLocal;
+                    out.push([w.id, aid, h.coarseOffsetS, h.rawScore]);
+                    if (w.id === followed) continue;
+                    for (const a of this.db.arrangements(w.id, aid)) {
+                        if (!this.db.track(a)) continue;
+                        const coarse = a === aid ? h.coarseOffsetS : null;
+                        jobs.push({ q: qi, aid: a, coarse, radius });
+                        owner.push(qi);
+                        keys.push(`${a}:${coarse}`);
+                    }
+                }
+                return out;
+            });
+            // a failed aligner is dropped: this chunk and every later one align on the CPU (all table misses)
+            let res: Float32Array = new Float32Array(jobs.length * 4).fill(NaN);
+            if (this.aligner && jobs.length) {
+                try {
+                    res = await this.aligner.align(pre.map((p) => p.q), jobs);
+                } catch (error) {
+                    this.aligner = null;
+                    this.onAlignerError?.(error);
+                }
+            }
+            const tables = pre.map(() => new Map<string, AlignmentScore>());
+            for (let j = 0; j < jobs.length; j++) if (!Number.isNaN(res[4 * j]!)) tables[owner[j]!]!.set(keys[j]!, scoreAt(res, j));
+            for (let qi = 0; qi < pre.length; qi++) {
+                const p = pre[qi]!;
+                const prev = st.get(p.i - 1)?.o;
+                if (prev && tr.locked) await this.db.ensureSongs([Math.floor(prev.aid / SONG_AID_STRIDE)]);
+                const table = tables[qi]!;
+                tr.lookup = (a, co, rad) => (rad === radius ? (table.get(`${a}:${co}`) ?? null) : null);
+                const o = tr.step(p.i * HOP_S, p.i * HOP_S + c, p.q, cands[qi]!);
+                st.push({ o, locked: tr.locked && o.tracked });
+            }
+            tr.lookup = null;
+        }
     }
 
     private async step(k: number, i: number, c: number, M: number, n: number): Promise<Stepped> {
@@ -272,7 +419,7 @@ export class Pipeline {
         const obs = this.chosen.items.map((o) => structuredClone(o));
         if (!this.flushed) {
             for (let i = this.chosen.length; ; i++) {
-                const avail = CTX.map((_, k) => this.stepped[k]!.get(i)).filter((s) => s !== undefined);
+                const avail = CTX.map((_, k) => (i < this.visLen(k) ? this.stepped[k]!.get(i) : undefined)).filter((s) => s !== undefined);
                 if (!avail.length) break;
                 obs.push(structuredClone((avail.find((s) => s.locked) ?? avail[avail.length - 1]!).o));
             }
@@ -282,7 +429,7 @@ export class Pipeline {
         for (const o of obs)
             if (o.tracked || (o.peakZ >= cfg.confirmLockPeakZ && o.score >= cfg.confirmLockScore)) songs.add(Math.floor(o.aid / SONG_AID_STRIDE));
         await this.db.ensureSongs(songs);
-        const spans = finalizeSegments(obs, this.dbRef(), this.cqt.data, this.cqt.frames, this.cache, cfg, this.cqt.base);
+        const spans = finalizeSegments(obs, this.dbRef(), this.cqt.data, this.view?.frames ?? this.cqt.frames, this.cache, cfg, this.cqt.base);
         // The window's oldest half is only context for the spans and the singing states (a lock needs
         // a dozen seconds of hits); what is before `freeze` stays as the last call reported it.
         const freeze = first > 0 ? from + Math.floor(this.horizonS / 2 / HOP_S) * HOP_S : 0;

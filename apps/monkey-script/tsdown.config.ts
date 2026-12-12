@@ -29,6 +29,8 @@ function workerModule(name: string, id: string, input: string): Plugin {
 
 const sttWorker = workerModule("captions-worker", "virtual:captions-worker", "src/captions/worker/main.ts");
 const liveCaughtWorker = workerModule("live-caught-worker", "virtual:live-caught-worker", "src/live-caught/worker/main.ts");
+const liveCaughtGpuWorker = workerModule("live-caught-gpu-worker", "virtual:live-caught-gpu-worker", "src/live-caught/worker/gpu.ts");
+const liveCaughtAlignWorker = workerModule("live-caught-align-worker", "virtual:live-caught-align-worker", "src/live-caught/worker/align.ts");
 
 export default defineConfig({
     entry: { "chan-necessity": "src/main.ts" },
@@ -42,5 +44,5 @@ export default defineConfig({
     outputOptions: { entryFileNames: "[name].user.js" },
     banner: renderMeta(meta),
     deps: { alwaysBundle: [/.*/] },
-    plugins: [sttWorker, liveCaughtWorker],
+    plugins: [sttWorker, liveCaughtWorker, liveCaughtGpuWorker, liveCaughtAlignWorker],
 });
