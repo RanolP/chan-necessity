@@ -246,14 +246,26 @@ export interface VodLane {
     keepFrom: number;
     to: number;
 }
-/** Splits the recording into `n` contiguous chunks, each preceded by about `leadS` seconds of the one before. */
-export function planLanes(plan: VodPlan, n: number, leadS: number): VodLane[] {
+/**
+ * Splits the recording into `n` contiguous chunks, each preceded by about `leadS` seconds of the one before.
+ * With `focusS` (the playhead) one more chunk starts at the unit holding it, so that lane reaches the playhead
+ * first; the other chunk boundaries stay where they were.
+ */
+export function planLanes(plan: VodPlan, n: number, leadS: number, focusS = 0): VodLane[] {
     const u = plan.units.length;
     n = Math.max(1, Math.min(n, u));
+    const starts: number[] = [];
+    for (let i = 0; i < n; i++) starts.push(Math.floor((i * u) / n));
+    if (focusS > 0 && u > 1) {
+        const at = plan.units.findIndex((x) => focusS < x.end);
+        const focus = at < 0 ? u - 1 : at;
+        if (focus > 0 && !starts.includes(focus)) starts.push(focus);
+        starts.sort((a, b) => a - b);
+    }
     const lanes: VodLane[] = [];
-    for (let i = 0; i < n; i++) {
-        const keepFrom = Math.floor((i * u) / n);
-        const to = Math.floor(((i + 1) * u) / n);
+    for (let i = 0; i < starts.length; i++) {
+        const keepFrom = starts[i];
+        const to = i + 1 < starts.length ? starts[i + 1] : u;
         let from = keepFrom;
         while (from > 0 && plan.units[keepFrom].start - plan.units[from - 1].start <= leadS) from--;
         lanes.push({ from, keepFrom, to });

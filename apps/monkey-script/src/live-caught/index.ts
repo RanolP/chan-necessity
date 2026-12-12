@@ -245,6 +245,12 @@ function routeOf(): Route | null {
         return Math.max(1, Math.min(cores, MAX_LANES, need, Math.floor(duration / MIN_CHUNK_S)));
     }
 
+    /** Where the viewer is in the VOD as it opens: the player's time, else the `t` of the page's URL. */
+    function startPosition(): number {
+        const t = video()?.currentTime || Number(new URLSearchParams(location.search).get("t"));
+        return Number.isFinite(t) && t > 0 ? t : 0;
+    }
+
     async function boot(s: Session) {
         const { signal } = s.abort;
         setStatus(s, "곡 인식 준비 중");
@@ -292,7 +298,9 @@ function routeOf(): Route | null {
             onGpu = false;
             if (!(await needWasmModel())) return;
         }
-        const ranges = plan ? planLanes(plan, laneCount(plan.duration), LEAD_S) : null;
+        // the playhead lane comes on top of the even split: shrinking the split instead moves every boundary,
+        // and the timeline depends on where the boundaries are
+        const ranges = plan ? planLanes(plan, laneCount(plan.duration), LEAD_S, startPosition()) : null;
         setStatus(s, "곡 인식 엔진 시작 중");
         let finals!: () => void;
         const allFinal = new Promise<void>((r) => (finals = r));
