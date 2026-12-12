@@ -145,6 +145,7 @@ export class Pipeline {
     }
 
     reset(): void {
+        this.db.resetStream();
         this.cqt.reset();
         this.embs.clear();
         this.sing.clear();

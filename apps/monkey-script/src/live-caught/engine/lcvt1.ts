@@ -222,6 +222,11 @@ export class Lcvt1Db {
         return { n, sid, off, codes, arr, hubQ };
     }
 
+    /** Forgets the per-shingle memo: shingle numbers start over with a new stream. */
+    resetStream(): void {
+        this.hops.clear();
+    }
+
     /** Stage-1 shingle search, memoised per shingle (the result does not depend on the window). */
     private hop(key: number, emb: Float32Array): HopHits {
         let h = this.hops.get(key);

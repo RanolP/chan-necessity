@@ -50,6 +50,8 @@ export interface VodPlan {
     playlist: string;
 }
 export interface VodSink {
+    /** The next chunk (an index into the planned chunks) starts: the engine starts over for it. */
+    begin(chunk: number): void;
     pcm(t0: number, pcm: Float32Array): void;
     reset(): void;
     flush(): void;
@@ -235,58 +237,84 @@ const fit = (pcm: Float32Array, n: number) => {
     return out;
 };
 
-// ---- lanes -----------------------------------------------------------------
+// ---- chunks ----------------------------------------------------------------
 /**
- * One analysis worker's share of the recording: it is fed units [from, to) in
- * order, of which [keepFrom, to) are its own; [from, keepFrom) is lead-in the
- * detector needs to lock on before its first own second.
+ * One piece of the recording for an analysis worker: it is fed units [from, to) in order, of which
+ * [keepFrom, to) are its own; [from, keepFrom) is lead-in the detector needs to lock on before its first own second.
+ * A preview is not part of the timeline: it only shows the playhead's song until the chunk holding it has got there.
  */
-export interface VodLane {
+export interface VodChunk {
     from: number;
     keepFrom: number;
     to: number;
+    /** One past the last unit analysed: the kept range ends at `to`, and the audio after it lets the last songs lock. */
+    pushTo: number;
+    preview?: boolean;
 }
+/** Seconds past the playhead that a preview covers. */
+const PREVIEW_AHEAD_S = 30;
+/** Seconds analysed past a chunk's end, so a song cut by the grid is recognised before the cut. */
+const TAIL_S = 30;
+
 /**
- * Splits the recording into `n` contiguous chunks, each preceded by about `leadS` seconds of the one before.
- * With `focusS` (the playhead) one more chunk starts at the unit holding it, so that lane reaches the playhead
- * first; the other chunk boundaries stay where they were.
+ * Cuts the recording on a fixed grid, one chunk per `chunkS` seconds of media time, each preceded by about `leadS`
+ * seconds of the one before. The grid depends on the recording alone, never on the machine or the playhead, so the
+ * timeline does not either. The returned order is the order to work in: the chunk holding the playhead `focusS`
+ * first (after its preview, when asked for), then the others in time order.
  */
-export function planLanes(plan: VodPlan, n: number, leadS: number, focusS = 0): VodLane[] {
+export function planChunks(plan: VodPlan, chunkS: number, leadS: number, focusS = 0, preview = false): VodChunk[] {
     const u = plan.units.length;
-    n = Math.max(1, Math.min(n, u));
     const starts: number[] = [];
-    for (let i = 0; i < n; i++) starts.push(Math.floor((i * u) / n));
-    if (focusS > 0 && u > 1) {
-        const at = plan.units.findIndex((x) => focusS < x.end);
-        const focus = at < 0 ? u - 1 : at;
-        if (focus > 0 && !starts.includes(focus)) starts.push(focus);
-        starts.sort((a, b) => a - b);
+    for (let k = 0; ; k++) {
+        const i = plan.units.findIndex((x) => x.start >= k * chunkS);
+        if (i < 0) break;
+        if (!starts.includes(i)) starts.push(i);
     }
-    const lanes: VodLane[] = [];
-    for (let i = 0; i < starts.length; i++) {
-        const keepFrom = starts[i];
-        const to = i + 1 < starts.length ? starts[i + 1] : u;
+    const back = (keepFrom: number) => {
         let from = keepFrom;
         while (from > 0 && plan.units[keepFrom].start - plan.units[from - 1].start <= leadS) from--;
-        lanes.push({ from, keepFrom, to });
+        return from;
+    };
+    const ahead = (to: number) => {
+        let end = to;
+        while (end < u && plan.units[end]!.start - plan.units[to]!.start < TAIL_S) end++;
+        return end;
+    };
+    const chunks: VodChunk[] = starts.map((keepFrom, i) => {
+        const to = i + 1 < starts.length ? starts[i + 1]! : u;
+        return { from: back(keepFrom), keepFrom, to, pushTo: to < u ? ahead(to) : u };
+    });
+    if (focusS <= 0) return chunks;
+    const at = plan.units.findIndex((x) => focusS < x.end);
+    const own = chunks.findIndex((c) => (at < 0 ? u - 1 : at) < c.to);
+    const [first] = chunks.splice(own, 1);
+    const out = [first!];
+    const f = at < 0 ? u - 1 : at;
+    if (preview && plan.units[f]!.start - plan.units[first!.keepFrom]!.start > PREVIEW_AHEAD_S) {
+        let to = f + 1;
+        while (to < u && plan.units[to]!.start - plan.units[f]!.start < PREVIEW_AHEAD_S) to++;
+        out.push({ from: back(f), keepFrom: f, to, pushTo: to, preview: true });
     }
-    return lanes;
+    return [...out, ...chunks];
 }
 
 // ---- run -------------------------------------------------------------------
-/** Fetches the lanes' units interleaved (every lane gets audio early) and pushes each lane's audio in order to its sink. */
-export async function runVod(plan: VodPlan, lanes: VodLane[], sinks: VodSink[], signal: AbortSignal): Promise<VodStats> {
+/**
+ * Works through `chunks` in order on the sinks (one per analysis worker): a sink that finishes a chunk takes the next.
+ * The chunks' units are fetched interleaved (every running chunk gets audio early) and pushed in order to the sink.
+ */
+export async function runVod(plan: VodPlan, chunks: VodChunk[], sinks: VodSink[], signal: AbortSignal): Promise<VodStats> {
     const t0 = performance.now();
     const n = plan.units.length;
-    const L = lanes.map((lane) => ({
-        lane,
-        next: lane.from, // next unit to fetch
-        consumed: lane.from, // units the lane's pusher has taken
-        slots: new Map<number, Promise<Uint8Array | null>>(),
-        resolvers: new Map<number, (v: Uint8Array | null) => void>(),
-    }));
-    for (const l of L)
-        for (let i = l.lane.from; i < l.lane.to; i++) l.slots.set(i, new Promise((r) => l.resolvers.set(i, r)));
+    interface Run {
+        chunk: VodChunk;
+        next: number; // next unit to fetch
+        consumed: number; // units the chunk's pusher has taken
+        slots: Map<number, Promise<Uint8Array | null>>;
+        resolvers: Map<number, (v: Uint8Array | null) => void>;
+    }
+    const running = new Set<Run>();
+    let queued = 0;
     const aborted = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     aborted.catch(() => {});
     const waiting = new Set<() => void>();
@@ -297,19 +325,20 @@ export async function runVod(plan: VodPlan, lanes: VodLane[], sinks: VodSink[], 
     let bytes = 0;
     const missing: number[] = [];
 
-    // The lane with the fewest units fetched so far that is still inside its lookahead, so no lane starves another.
+    // The chunk with the fewest units fetched so far that is still inside its lookahead, so no chunk starves another.
     const pick = () => {
-        let best: (typeof L)[number] | null = null;
-        for (const l of L) {
-            if (l.next >= l.lane.to || l.next - l.consumed >= LOOKAHEAD) continue;
-            if (!best || l.next - l.lane.from < best.next - best.lane.from) best = l;
+        let best: Run | null = null;
+        for (const l of running) {
+            if (l.next >= l.chunk.pushTo || l.next - l.consumed >= LOOKAHEAD) continue;
+            if (!best || l.next - l.chunk.from < best.next - best.chunk.from) best = l;
         }
         return best;
     };
+    const fetchesLeft = () => queued < chunks.length || [...running].some((l) => l.next < l.chunk.pushTo);
     const fetcher = async () => {
         for (;;) {
             if (signal.aborted) return;
-            if (L.every((l) => l.next >= l.lane.to)) return;
+            if (!fetchesLeft()) return;
             const l = pick();
             if (!l) {
                 await Promise.race([new Promise<void>((r) => waiting.add(r)), aborted]);
@@ -331,16 +360,30 @@ export async function runVod(plan: VodPlan, lanes: VodLane[], sinks: VodSink[], 
     fetchers.forEach((w) => w.catch(() => {}));
 
     let pushedTotal = 0;
-    const pusher = async (li: number) => {
-        const { lane, slots } = L[li];
-        const sink = sinks[li];
+    const pusher = async (sink: VodSink) => {
+        for (;;) {
+            if (queued >= chunks.length) return;
+            const ci = queued++;
+            const chunk = chunks[ci]!;
+            const run: Run = { chunk, next: chunk.from, consumed: chunk.from, slots: new Map(), resolvers: new Map() };
+            for (let i = chunk.from; i < chunk.pushTo; i++) run.slots.set(i, new Promise((r) => run.resolvers.set(i, r)));
+            running.add(run);
+            sink.begin(ci);
+            wake();
+            await pushChunk(sink, run);
+            running.delete(run);
+            wake();
+        }
+    };
+    const pushChunk = async (sink: VodSink, run: Run) => {
+        const { chunk, slots } = run;
         let pushed = 0; // seconds pushed since the last reset
         let tail: Uint8Array | null = null; // last ADTS frame of the previous unit, to warm the decoder
-        for (let i = lane.from; i < lane.to; i++) {
+        for (let i = chunk.from; i < chunk.pushTo; i++) {
             const data = await Promise.race([slots.get(i)!, aborted]);
             slots.delete(i);
             const unit = plan.units[i];
-            L[li].consumed = i + 1;
+            run.consumed = i + 1;
             wake();
             if (!data) {
                 missing.push(i);
@@ -375,14 +418,14 @@ export async function runVod(plan: VodPlan, lanes: VodLane[], sinks: VodSink[], 
             while (pushed - sink.processed() > MAX_AHEAD_S) await Promise.race([sleep(250, signal), aborted]);
             sink.pcm(unit.start, pcm);
             pushed += total / SR;
-            if (i >= lane.keepFrom) pushedTotal += total / SR;
+            if (i >= chunk.keepFrom && !chunk.preview) pushedTotal += total / SR;
             sink.progress(unit.end);
         }
         sink.flush();
     };
-    await Promise.all(L.map((_, i) => pusher(i)));
+    await Promise.all(sinks.map((sink) => pusher(sink)));
     const stats: VodStats = { pushedSeconds: pushedTotal, wallMs: Math.round(performance.now() - t0), units: n, missing, bytes };
-    logger.info("vod pushed {pushedSeconds} {wallMs} {units} {missing} {bytes} {lanes}", { ...stats, missing: missing.length, lanes: lanes.length });
+    logger.info("vod pushed {pushedSeconds} {wallMs} {units} {missing} {bytes} {lanes}", { ...stats, missing: missing.length, lanes: sinks.length });
     return stats;
 }
 

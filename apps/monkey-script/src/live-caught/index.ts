@@ -1,6 +1,6 @@
 // Song detection ("곡 자동 인식"): which song the streamer is singing, live
 // and on VODs, with live-caught v0.7.2 running on the CPU in a worker. Off
-// by default (settings panel). Only observes: it reads the audio the page
+// by default (the player's settings menu, menu.ts). Only observes: it reads the audio the page
 // already plays or the public HLS the player itself fetches, and never posts.
 //
 // It reports only the song's name and the current position in it, as a chip
@@ -29,7 +29,7 @@ import type { FromWorker, LoadMessage, Segment, ToWorker } from "./protocol.ts";
 import { isEnabled, SETTING_EVENT } from "./setting.ts";
 import { createUi, segmentLabel } from "./ui.ts";
 import { shift, stitch, type LaneTimeline } from "./stitch.ts";
-import { planLanes, planVod, runVod, VodUnavailable, type VodPlan, type VodStats } from "./vod.ts";
+import { planChunks, planVod, runVod, VodUnavailable, type VodChunk, type VodPlan, type VodSink, type VodStats } from "./vod.ts";
 import { alignWorkerSource, gpuWorkerSource, workerSource } from "./worker-source.ts";
 import type { AlignIn, AlignOut } from "./worker/align.ts";
 import type { GpuIn, GpuOut } from "./worker/gpu.ts";
@@ -45,16 +45,37 @@ const LEAD_S = 60;
 const ASSUMED_SPEED = 20;
 const TARGET_S = 45;
 const MIN_CHUNK_S = 300;
+/** A VOD is cut on a fixed grid of this many seconds of media time, so its timeline does not depend on the machine or the playhead. */
+const CHUNK_S = 600;
+/** The playhead's preview serves the chip until its real chunk has analysed this far past the playhead. */
+const PREVIEW_HANDOVER_S = 30;
 /** Lanes beyond this add contention, not throughput (measured knee on 12 physical cores). */
 const MAX_LANES = 14;
 
-/** One analysis worker and the timeline it has reported. */
+/** One chunk's analysis on a worker: its timeline, and the epoch of the worker's reset that started (or last restarted) it. */
+interface ChunkRec {
+    tl: LaneTimeline;
+    epoch: number;
+    final: boolean;
+    processed: number;
+    /** Only shows the playhead's song until its chunk is there; never part of the stitched timeline. */
+    preview: boolean;
+}
+const newRec = (keepStart: number, keepEnd: number, epoch: number, preview = false): ChunkRec => ({ tl: { origin: 0, keepStart, keepEnd, segments: [], frozen: [] }, epoch, final: false, processed: 0, preview });
+
+/** One analysis worker and the timelines it has reported (one per chunk it analysed). */
 interface Lane {
     worker: Worker;
     ready: boolean;
     /** Resets issued to the worker; its timelines of an older epoch are stale. */
     epoch: number;
-    tl: LaneTimeline;
+    /** The chunk being analysed (the last of `chunks`). */
+    cur: ChunkRec;
+    chunks: ChunkRec[];
+    /** A chunk has begun: `chunks` no longer holds the placeholder. */
+    used: boolean;
+    /** The VOD run has no more chunks for this lane. */
+    closed: boolean;
     /** The next pcm starts a new stretch (the first, or after a reset): its t0 becomes the origin. */
     needOrigin: boolean;
     processed: number;
@@ -86,6 +107,8 @@ interface Session {
     /** Capture second the realtime tap has reached (live). */
     captured: number;
     duration: number;
+    /** Where the viewer was as the VOD opened. */
+    focusS: number;
     note: string | null;
     detach: (() => void)[];
 }
@@ -111,7 +134,7 @@ function routeOf(): Route | null {
     function render(s: Session) {
         if (current !== s) return;
         if (s.stale) {
-            s.segments = stitch(s.lanes.map((l) => l.tl));
+            s.segments = stitch(s.lanes.flatMap((l) => l.chunks.filter((c) => !c.preview).map((c) => c.tl)).sort((a, b) => a.keepStart - b.keepStart));
             s.stale = false;
         }
         // The timeline's tail is a few seconds of not_singing until more audio
@@ -119,16 +142,31 @@ function routeOf(): Route | null {
         if (s.route.kind === "live") ui.label(segmentLabel(s.segments.findLast((seg) => seg.label !== "not_singing" && seg.end_s >= s.processed - 10), s.captured));
         if (s.route.kind === "vod") {
             const t = video()?.currentTime ?? 0;
-            ui.label(segmentLabel(s.segments.find((seg) => seg.start_s <= t && t < seg.end_s), t));
+            ui.label(segmentLabel(previewAt(s, t) ?? s.segments.find((seg) => seg.start_s <= t && t < seg.end_s), t));
             const d = s.duration || video()?.duration || 0;
             ui.marks(s.segments, Number.isFinite(d) ? d : 0, seekTo);
         }
+    }
+    /** The playhead's song from its preview, while the chunk that holds the playhead has not yet got past it. */
+    function previewAt(s: Session, t: number): Segment | undefined {
+        const recs = s.lanes.flatMap((l) => l.chunks);
+        const pv = recs.find((c) => c.preview);
+        if (!pv || !s.focusS) return undefined;
+        const home = recs.find((c) => !c.preview && c.tl.keepStart <= s.focusS && s.focusS < c.tl.keepEnd);
+        if (home && (home.final || home.tl.origin + home.processed >= s.focusS + PREVIEW_HANDOVER_S)) return undefined;
+        return pv.tl.segments.map((x) => shift(x, pv.tl.origin)).find((seg) => seg.start_s <= t && t < seg.end_s);
     }
     const setStatus = (s: Session, text: string | null) => current === s && ui.status(text);
 
     /** A lane that fails after it was ready will send no more: it counts as final so that the VOD run ends. */
     function failLane(lane: Lane, onFinal: () => void) {
         lane.failed = true;
+        lane.final = true;
+        onFinal();
+    }
+    /** A lane is final once the run has no more chunks for it and every chunk it took has flushed. */
+    function settle(lane: Lane, onFinal: () => void) {
+        if (lane.final || !lane.closed || !lane.chunks.every((c) => c.final)) return;
         lane.final = true;
         onFinal();
     }
@@ -140,19 +178,22 @@ function routeOf(): Route | null {
                 logger.info("worker ready {songs}", { songs: m.songs });
                 onReady();
                 break;
-            case "timeline":
-                if (m.epoch !== lane.epoch) break; // audio from before a reset
-                lane.tl.segments = m.segments;
-                lane.processed = m.processed;
+            case "timeline": {
+                const rec = lane.chunks.find((c) => c.epoch === m.epoch);
+                if (!rec) break; // audio from before a reset
+                rec.tl.segments = m.segments;
+                rec.processed = m.processed;
+                if (rec === lane.cur) lane.processed = m.processed;
                 s.stale = true;
                 if (s.lanes.length === 1) s.processed = m.processed;
                 // a VOD is drawn by the one-second clock; live shows each timeline at once
                 if (s.route.kind === "live" || m.final) render(s);
                 if (m.final) {
-                    lane.final = true;
-                    onFinal();
+                    rec.final = true;
+                    settle(lane, onFinal);
                 }
                 break;
+            }
             case "error":
                 logger.error("worker error {message}", { message: m.message });
                 if (lane.ready) failLane(lane, onFinal);
@@ -165,12 +206,13 @@ function routeOf(): Route | null {
     }
 
     /** Starts one analysis worker; resolves when it has loaded the model and the DB. */
-    function spawnLane(s: Session, assets: Assets, gpuPort: MessagePort | null, alignPort: MessagePort | null, keepStart: number, keepEnd: number, onFinal: () => void): { lane: Lane; ready: Promise<void> } {
+    function spawnLane(s: Session, assets: Assets, gpuPort: MessagePort | null, alignPort: MessagePort | null, onFinal: () => void): { lane: Lane; ready: Promise<void> } {
         const { signal } = s.abort;
         const url = URL.createObjectURL(new Blob([workerSource()], { type: "text/javascript" }));
         const worker = new Worker(url, { type: "module" });
         URL.revokeObjectURL(url);
-        const lane: Lane = { worker, ready: false, epoch: 0, tl: { origin: 0, keepStart, keepEnd, segments: [], frozen: [] }, needOrigin: true, processed: 0, final: false, failed: false };
+        const cur = newRec(0, Infinity, 0);
+        const lane: Lane = { worker, ready: false, epoch: 0, cur, chunks: [cur], used: false, closed: false, needOrigin: true, processed: 0, final: false, failed: false };
         const ready = new Promise<void>((resolve, reject) => {
             worker.onmessage = (ev: MessageEvent<FromWorker>) => onWorkerMessage(s, lane, ev.data, resolve, reject, onFinal);
             worker.onerror = (ev) => {
@@ -238,6 +280,7 @@ function routeOf(): Route | null {
 
     /** How many workers a recording of `duration` seconds gets. */
     function laneCount(duration: number): number {
+        // the workers share the chunks of the grid; the count changes how fast the VOD is done, not what is found
         const forced = Number(GM_getValue(KEY_LANES));
         if (Number.isInteger(forced) && forced > 0) return forced;
         const cores = Math.max(1, (navigator.hardwareConcurrency || 4) - 2);
@@ -298,9 +341,10 @@ function routeOf(): Route | null {
             onGpu = false;
             if (!(await needWasmModel())) return;
         }
-        // the playhead lane comes on top of the even split: shrinking the split instead moves every boundary,
-        // and the timeline depends on where the boundaries are
-        const ranges = plan ? planLanes(plan, laneCount(plan.duration), LEAD_S, startPosition()) : null;
+        const laneN = plan ? laneCount(plan.duration) : 1;
+        const focusS = plan ? startPosition() : 0;
+        s.focusS = focusS;
+        const ranges = plan ? planChunks(plan, CHUNK_S, LEAD_S, focusS, laneN > 1) : null;
         setStatus(s, "곡 인식 엔진 시작 중");
         let finals!: () => void;
         const allFinal = new Promise<void>((r) => (finals = r));
@@ -315,7 +359,7 @@ function routeOf(): Route | null {
                     s.align = null;
                 });
             }
-            const spawned = (ranges ?? [null]).map((r) => {
+            const spawned = Array.from({ length: ranges ? Math.min(laneN, ranges.length) : 1 }, () => {
                 let port: MessagePort | null = null;
                 if (s.gpu) {
                     const ch = new MessageChannel();
@@ -328,7 +372,7 @@ function routeOf(): Route | null {
                     s.align.postMessage({ type: "port", port: ch.port1 } satisfies AlignIn, [ch.port1]);
                     alignPort = ch.port2;
                 }
-                return spawnLane(s, assets, port, alignPort, r && plan ? plan.units[r.keepFrom].start : 0, r && plan ? (r.to >= plan.units.length ? Infinity : plan.units[r.to].start) : Infinity, onFinal);
+                return spawnLane(s, assets, port, alignPort, onFinal);
             });
             s.lanes = spawned.map((x) => x.lane);
             s.worker = s.lanes[0].worker;
@@ -362,7 +406,7 @@ function routeOf(): Route | null {
         s.ready = true;
         setStatus(s, null);
         if (plan && ranges) {
-            const fallback = await vodFull(s, plan, ranges, allFinal);
+            const fallback = await vodFull(s, plan, ranges, allFinal, onFinal);
             if (fallback === null || signal.aborted) return;
             s.note = fallback;
             if (onGpu) {
@@ -370,7 +414,7 @@ function routeOf(): Route | null {
                 for (const l of s.lanes) l.worker.terminate();
                 s.lanes = [];
                 if (!(await needWasmModel())) return;
-                const sp = spawnLane(s, result.assets, null, null, 0, Infinity, onFinal);
+                const sp = spawnLane(s, result.assets, null, null, onFinal);
                 s.lanes = [sp.lane];
                 s.worker = sp.lane.worker;
                 try {
@@ -388,47 +432,64 @@ function routeOf(): Route | null {
 
     // The whole recording, split over the session's workers; returns null when
     // done (or aborted), or the reason it could not be had.
-    async function vodFull(s: Session, plan: VodPlan, ranges: ReturnType<typeof planLanes>, allFinal: Promise<void>): Promise<string | null> {
+    async function vodFull(s: Session, plan: VodPlan, chunks: VodChunk[], allFinal: Promise<void>, onFinal: () => void): Promise<string | null> {
         const { signal } = s.abort;
         s.duration = plan.duration;
         const total = Math.ceil(plan.duration / 60);
-        const own = ranges.map((r) => plan.units[r.to - 1].end - plan.units[r.keepFrom].start);
-        const done = ranges.map(() => 0);
+        const own = chunks.map((r) => plan.units[r.to - 1].end - plan.units[r.keepFrom].start);
+        const done = chunks.map(() => 0);
         let lastStatus = 0;
         let stats: VodStats;
         try {
             stats = await runVod(
                 plan,
-                ranges,
-                s.lanes.map((lane, i) => ({
-                    pcm: (t0, pcm) => {
-                        if (lane.needOrigin) {
-                            lane.tl.origin = t0;
-                            lane.needOrigin = false;
-                        }
-                        post(s, { type: "pcm", t0, pcm }, [pcm.buffer], lane);
-                    },
-                    reset: () => {
-                        // what the worker has found so far stays; it starts over from the next audio
-                        lane.tl.frozen.push(...lane.tl.segments.map((x) => shift(x, lane.tl.origin)));
-                        lane.tl.segments = [];
-                        lane.needOrigin = true;
-                        lane.epoch++;
-                        lane.processed = 0;
-                        s.stale = true;
-                        post(s, { type: "reset" }, [], lane);
-                    },
-                    flush: () => post(s, { type: "flush" }, [], lane),
-                    // a failed lane sends nothing more: it must not hold the page's read-ahead back
-                    processed: () => (lane.failed ? Infinity : lane.processed),
-                    progress: (sec) => {
-                        done[i] = Math.max(0, Math.min(own[i], sec - plan.units[ranges[i].keepFrom].start));
-                        const now = performance.now();
-                        if (now - lastStatus < 250) return;
-                        lastStatus = now;
-                        setStatus(s, `분석 ${Math.min(Math.floor(done.reduce((x, y) => x + y, 0) / 60), total)}/${total}분`);
-                    },
-                })),
+                chunks,
+                s.lanes.map((lane) => {
+                    let ci = 0;
+                    return {
+                        begin: (chunk) => {
+                            const c = chunks[chunk]!;
+                            ci = chunk;
+                            if (!lane.used) (lane.chunks = []), (lane.used = true);
+                            lane.epoch++;
+                            lane.processed = 0;
+                            lane.needOrigin = true;
+                            lane.cur = newRec(plan.units[c.keepFrom].start, c.to >= plan.units.length ? Infinity : plan.units[c.to].start, lane.epoch, !!c.preview);
+                            lane.chunks.push(lane.cur);
+                            s.stale = true;
+                            post(s, { type: "reset" }, [], lane);
+                        },
+                        pcm: (t0, pcm) => {
+                            if (lane.needOrigin) {
+                                lane.cur.tl.origin = t0;
+                                lane.needOrigin = false;
+                            }
+                            post(s, { type: "pcm", t0, pcm }, [pcm.buffer], lane);
+                        },
+                        reset: () => {
+                            // what the worker has found so far stays; it starts over from the next audio
+                            lane.cur.tl.frozen.push(...lane.cur.tl.segments.map((x) => shift(x, lane.cur.tl.origin)));
+                            lane.cur.tl.segments = [];
+                            lane.needOrigin = true;
+                            lane.epoch++;
+                            lane.cur.epoch = lane.epoch;
+                            lane.processed = 0;
+                            s.stale = true;
+                            post(s, { type: "reset" }, [], lane);
+                        },
+                        flush: () => post(s, { type: "flush" }, [], lane),
+                        // a failed lane sends nothing more: it must not hold the page's read-ahead back
+                        processed: () => (lane.failed ? Infinity : lane.processed),
+                        progress: (sec) => {
+                            if (chunks[ci]!.preview) return;
+                            done[ci] = Math.max(0, Math.min(own[ci]!, sec - plan.units[chunks[ci]!.keepFrom].start));
+                            const now = performance.now();
+                            if (now - lastStatus < 250) return;
+                            lastStatus = now;
+                            setStatus(s, `분석 ${Math.min(Math.floor(done.reduce((x, y) => x + y, 0) / 60), total)}/${total}분`);
+                        },
+                    } satisfies VodSink;
+                }),
                 signal,
             );
         } catch (error) {
@@ -437,6 +498,11 @@ function routeOf(): Route | null {
             dropExtraLanes(s);
             releaseGpu(s);
             return error instanceof Error ? error.message : String(error);
+        }
+        // no more chunks: a lane is final once what it took has flushed
+        for (const l of s.lanes) {
+            l.closed = true;
+            settle(l, onFinal);
         }
         setStatus(s, `분석 마무리 중 (${total}분)`);
         await Promise.race([allFinal, new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(signal.reason), { once: true }))]).catch(() => {});
@@ -448,9 +514,12 @@ function routeOf(): Route | null {
             dropExtraLanes(s);
             return "분석 중 오류";
         }
+        // the previews have served: what is shown from here is the stitched grid alone
+        for (const l of s.lanes) l.chunks = l.chunks.filter((c) => !c.preview);
+        s.stale = true;
         render(s);
         setStatus(s, null);
-        window.dispatchEvent(new CustomEvent("cb-live-caught-vod-done", { detail: { ...stats, lanes: ranges.length, sinceStartMs: Math.round(performance.now() - s.startedAt) } }));
+        window.dispatchEvent(new CustomEvent("cb-live-caught-vod-done", { detail: { ...stats, lanes: s.lanes.length, sinceStartMs: Math.round(performance.now() - s.startedAt) } }));
         return null;
     }
 
@@ -494,11 +563,8 @@ function routeOf(): Route | null {
             s.processed = 0;
             s.captured = baseNow();
             lane.epoch++;
-            lane.tl.segments = [];
-            lane.tl.frozen = [];
-            lane.tl.origin = 0;
-            lane.tl.keepStart = 0;
-            lane.tl.keepEnd = Infinity;
+            lane.cur = newRec(0, Infinity, lane.epoch);
+            lane.chunks = [lane.cur];
             s.stale = false;
             post(s, { type: "reset", live: true });
             tap.reset(s.captured);
@@ -545,7 +611,7 @@ function routeOf(): Route | null {
         if (current?.key === key) return;
         stop();
         if (!route || !key) return;
-        const s: Session = { key, route, abort: new AbortController(), worker: null, lanes: [], ready: false, stale: false, startedAt: performance.now(), segments: [], processed: 0, tap: null, captured: 0, duration: 0, note: null, detach: [], gpu: null, align: null };
+        const s: Session = { focusS: 0, key, route, abort: new AbortController(), worker: null, lanes: [], ready: false, stale: false, startedAt: performance.now(), segments: [], processed: 0, tap: null, captured: 0, duration: 0, note: null, detach: [], gpu: null, align: null };
         current = s;
         ui.start();
         // The position in the song moves on its own between timelines.
