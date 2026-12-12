@@ -41,6 +41,8 @@ const LEAD_S = 60;
 const ASSUMED_SPEED = 20;
 const TARGET_S = 45;
 const MIN_CHUNK_S = 300;
+/** Lanes beyond this add contention, not throughput (measured knee on 12 physical cores). */
+const MAX_LANES = 14;
 
 /** One analysis worker and the timeline it has reported. */
 interface Lane {
@@ -166,7 +168,7 @@ function routeOf(): Route | null {
     function laneCount(duration: number): number {
         const cores = Math.max(1, (navigator.hardwareConcurrency || 4) - 2);
         const need = Math.ceil(duration / (TARGET_S * ASSUMED_SPEED));
-        return Math.max(1, Math.min(cores, need, Math.floor(duration / MIN_CHUNK_S)));
+        return Math.max(1, Math.min(cores, MAX_LANES, need, Math.floor(duration / MIN_CHUNK_S)));
     }
 
     async function boot(s: Session) {
