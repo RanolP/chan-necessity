@@ -1,0 +1,53 @@
+import { cbSplit } from "../shared/split-context.ts";
+import { isEnabled, setEnabled, SETTING_EVENT } from "./setting.ts";
+
+// ---- 곡 자동 인식: 플레이어 설정 메뉴의 스위치 행 ------------------------
+// A row in the player's own settings menu, built from the markup of its
+// native switch rows (Vivid screen, 라디오 모드), so it takes the player's
+// styling and fullscreen rules. The player rebuilds its menu, so a mutation
+// observer puts the row back. Split columns never run song detection, so
+// they get no row.
+(() => {
+    "use strict";
+    if (cbSplit.frame || window.top !== window) return;
+
+    const ROW = "cb-lc-intro";
+    const LABEL = "곡 자동 인식 (실험, 약 18MB 다운로드)";
+
+    function make() {
+        const row = document.createElement("div");
+        row.setAttribute("role", "menuitemcheckbox");
+        row.tabIndex = 0;
+        row.className = `pzp-ui-setting-home-item ${ROW}`;
+        row.setAttribute("label", LABEL);
+        row.innerHTML =
+            '<div class="pzp-ui-setting-home-item__top"><div class="pzp-ui-setting-home-item__left"><span class="pzp-ui-setting-home-item__label"></span></div>' +
+            '<div class="pzp-ui-setting-home-item__right"><div role="switch" class="pzp-ui-toggle"><input type="checkbox" tabindex="-1" class="pzp-ui-toggle__checkbox"> <div class="pzp-ui-toggle__handle"></div></div></div></div>';
+        row.querySelector(".pzp-ui-setting-home-item__label")!.textContent = LABEL;
+        const flip = (event: Event) => {
+            // The player reads clicks under its menu as its own commands.
+            event.preventDefault();
+            event.stopPropagation();
+            setEnabled(!isEnabled());
+        };
+        row.addEventListener("click", flip);
+        row.addEventListener("keydown", (event) => (event.key === "Enter" || event.key === " ") && flip(event));
+        return row;
+    }
+    function sync(row: Element) {
+        const on = isEnabled();
+        row.setAttribute("aria-checked", String(on));
+        row.querySelector<HTMLInputElement>(".pzp-ui-toggle__checkbox")!.checked = on;
+    }
+    const update = () => {
+        const menu = document.querySelector(".pzp-pc > .pzp-pc__settings");
+        if (!menu || menu.querySelector(`:scope > .${ROW}`)) return;
+        const row = make();
+        sync(row);
+        const anchor = menu.querySelector(":scope > .setting-radio-mode") ?? menu.querySelector(":scope > .pzp-setting-intro-filter");
+        anchor ? anchor.after(row) : menu.append(row);
+    };
+    window.addEventListener(SETTING_EVENT, () => document.querySelectorAll(`.${ROW}`).forEach(sync));
+    update();
+    new MutationObserver(update).observe(document, { childList: true, subtree: true });
+})();
