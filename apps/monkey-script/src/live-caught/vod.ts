@@ -10,7 +10,7 @@
 //   2b. live replay (no inKey): liveRewindPlaybackJson.media[0].path is the
 //        HLS master playlist URL.
 //   3. master -> the lowest-bandwidth variant (144p; audio is muxed with the
-//        video, never a separate track, ~14 KB/s) -> its media playlist.
+//        video, never a separate track; ~26 KB/s in all) -> its media playlist.
 //   4. segments: 4 s MPEG-TS (normal VOD) or 1 s fMP4 parts + EXT-X-MAP init
 //        (live replay). The playlists name segments without the query token
 //        that authorises them, so each segment URL takes the playlist's query.
@@ -22,12 +22,12 @@ import { demuxTsAudio, splitAdts } from "../shared/mpegts.ts";
 const logger = getLogger(["live-caught", "vod"]);
 
 export const SR = 16000;
-const CONCURRENCY = 4;
+const CONCURRENCY = 8;
 const LOOKAHEAD = 12; // units fetched ahead of the one being pushed
 const FMP4_PARTS_PER_UNIT = 8;
 const RETRIES = 4;
 /** PCM may run this far ahead of what the worker reports processed. */
-const MAX_AHEAD_S = 240;
+const MAX_AHEAD_S = 90;
 
 /** Why the whole recording cannot be fetched; the page falls back to live. */
 export class VodUnavailable extends Error {}
@@ -235,94 +235,142 @@ const fit = (pcm: Float32Array, n: number) => {
     return out;
 };
 
+// ---- lanes -----------------------------------------------------------------
+/**
+ * One analysis worker's share of the recording: it is fed units [from, to) in
+ * order, of which [keepFrom, to) are its own; [from, keepFrom) is lead-in the
+ * detector needs to lock on before its first own second.
+ */
+export interface VodLane {
+    from: number;
+    keepFrom: number;
+    to: number;
+}
+/** Splits the recording into `n` contiguous chunks, each preceded by about `leadS` seconds of the one before. */
+export function planLanes(plan: VodPlan, n: number, leadS: number): VodLane[] {
+    const u = plan.units.length;
+    n = Math.max(1, Math.min(n, u));
+    const lanes: VodLane[] = [];
+    for (let i = 0; i < n; i++) {
+        const keepFrom = Math.floor((i * u) / n);
+        const to = Math.floor(((i + 1) * u) / n);
+        let from = keepFrom;
+        while (from > 0 && plan.units[keepFrom].start - plan.units[from - 1].start <= leadS) from--;
+        lanes.push({ from, keepFrom, to });
+    }
+    return lanes;
+}
+
 // ---- run -------------------------------------------------------------------
-export async function runVod(plan: VodPlan, sink: VodSink, signal: AbortSignal): Promise<VodStats> {
+/** Fetches the lanes' units interleaved (every lane gets audio early) and pushes each lane's audio in order to its sink. */
+export async function runVod(plan: VodPlan, lanes: VodLane[], sinks: VodSink[], signal: AbortSignal): Promise<VodStats> {
     const t0 = performance.now();
     const n = plan.units.length;
-    const slots = plan.units.map(() => {
-        let resolveSlot!: (v: Uint8Array | null) => void;
-        const promise = new Promise<Uint8Array | null>((r) => (resolveSlot = r));
-        return { promise, resolve: resolveSlot };
-    });
+    const L = lanes.map((lane) => ({
+        lane,
+        next: lane.from, // next unit to fetch
+        consumed: lane.from, // units the lane's pusher has taken
+        slots: new Map<number, Promise<Uint8Array | null>>(),
+        resolvers: new Map<number, (v: Uint8Array | null) => void>(),
+    }));
+    for (const l of L)
+        for (let i = l.lane.from; i < l.lane.to; i++) l.slots.set(i, new Promise((r) => l.resolvers.set(i, r)));
     const aborted = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     aborted.catch(() => {});
-    let next = 0;
-    let consumed = 0;
     const waiting = new Set<() => void>();
+    const wake = () => {
+        for (const r of waiting) r();
+        waiting.clear();
+    };
     let bytes = 0;
     const missing: number[] = [];
 
-    const worker = async () => {
+    // The lane with the fewest units fetched so far that is still inside its lookahead, so no lane starves another.
+    const pick = () => {
+        let best: (typeof L)[number] | null = null;
+        for (const l of L) {
+            if (l.next >= l.lane.to || l.next - l.consumed >= LOOKAHEAD) continue;
+            if (!best || l.next - l.lane.from < best.next - best.lane.from) best = l;
+        }
+        return best;
+    };
+    const fetcher = async () => {
         for (;;) {
-            const idx = next++;
-            if (idx >= n) return;
-            while (idx - consumed >= LOOKAHEAD) {
-                await Promise.race([new Promise<void>((r) => waiting.add(r)), aborted]);
-            }
             if (signal.aborted) return;
+            if (L.every((l) => l.next >= l.lane.to)) return;
+            const l = pick();
+            if (!l) {
+                await Promise.race([new Promise<void>((r) => waiting.add(r)), aborted]);
+                continue;
+            }
+            const idx = l.next++;
             try {
                 const data = await plan.units[idx].fetch(signal);
                 bytes += data.length;
-                slots[idx].resolve(data);
+                l.resolvers.get(idx)!(data);
             } catch (error) {
                 if (signal.aborted) return;
                 logger.warn("vod unit missing {unit} {start} {error}", { unit: idx, start: plan.units[idx].start, error });
-                slots[idx].resolve(null);
+                l.resolvers.get(idx)!(null);
             }
         }
     };
-    const workers = Array.from({ length: Math.min(CONCURRENCY, n) }, worker);
-    workers.forEach((w) => w.catch(() => {}));
+    const fetchers = Array.from({ length: Math.min(CONCURRENCY, n) }, fetcher);
+    fetchers.forEach((w) => w.catch(() => {}));
 
-    let pushed = 0; // seconds pushed since the last reset
     let pushedTotal = 0;
-    let tail: Uint8Array | null = null; // last ADTS frame of the previous unit, to warm the decoder
-    for (let i = 0; i < n; i++) {
-        const data = await Promise.race([slots[i].promise, aborted]);
-        const unit = plan.units[i];
-        consumed = i + 1;
-        for (const r of waiting) r();
-        waiting.clear();
-        if (!data) {
-            missing.push(i);
-            logger.warn("vod gap, resetting the engine {unit} {start}", { unit: i, start: unit.start });
-            sink.reset();
-            pushed = 0;
-            tail = null;
-            continue;
+    const pusher = async (li: number) => {
+        const { lane, slots } = L[li];
+        const sink = sinks[li];
+        let pushed = 0; // seconds pushed since the last reset
+        let tail: Uint8Array | null = null; // last ADTS frame of the previous unit, to warm the decoder
+        for (let i = lane.from; i < lane.to; i++) {
+            const data = await Promise.race([slots.get(i)!, aborted]);
+            slots.delete(i);
+            const unit = plan.units[i];
+            L[li].consumed = i + 1;
+            wake();
+            if (!data) {
+                missing.push(i);
+                logger.warn("vod gap, resetting the engine {unit} {start}", { unit: i, start: unit.start });
+                sink.reset();
+                pushed = 0;
+                tail = null;
+                continue;
+            }
+            const total = Math.round(unit.end * SR) - Math.round(unit.start * SR);
+            let pcm: Float32Array;
+            try {
+                if (plan.kind === "ts") {
+                    // A segment decoded alone is wrong in its first AAC frame (no
+                    // overlap from the one before), so the previous segment's last
+                    // frame is decoded first and its output dropped.
+                    const { frames, sampleRate } = splitAdts(data);
+                    const decoded = await decodeToPcm(tail ? concat(tail, data) : data);
+                    const drop = tail ? Math.round((1024 * SR) / sampleRate) : 0;
+                    pcm = fit(decoded.subarray(drop), total);
+                    const last = frames[frames.length - 1];
+                    tail = last ? data.slice(last[0], last[1]) : null;
+                } else pcm = fit(await decodeToPcm(data), total);
+            } catch (error) {
+                logger.warn("vod decode failed, resetting the engine {unit} {start} {error}", { unit: i, start: unit.start, error });
+                missing.push(i);
+                sink.reset();
+                pushed = 0;
+                tail = null;
+                continue;
+            }
+            while (pushed - sink.processed() > MAX_AHEAD_S) await Promise.race([sleep(250, signal), aborted]);
+            sink.pcm(unit.start, pcm);
+            pushed += total / SR;
+            if (i >= lane.keepFrom) pushedTotal += total / SR;
+            sink.progress(unit.end);
         }
-        const total = Math.round(unit.end * SR) - Math.round(unit.start * SR);
-        let pcm: Float32Array;
-        try {
-            if (plan.kind === "ts") {
-                // A segment decoded alone is wrong in its first AAC frame (no
-                // overlap from the one before), so the previous segment's last
-                // frame is decoded first and its output dropped.
-                const { frames, sampleRate } = splitAdts(data);
-                const bytes2 = tail ? concat(tail, data) : data;
-                const decoded = await decodeToPcm(bytes2);
-                const drop = tail ? Math.round((1024 * SR) / sampleRate) : 0;
-                pcm = fit(decoded.subarray(drop), total);
-                const last = frames[frames.length - 1];
-                tail = last ? data.slice(last[0], last[1]) : null;
-            } else pcm = fit(await decodeToPcm(data), total);
-        } catch (error) {
-            logger.warn("vod decode failed, resetting the engine {unit} {start} {error}", { unit: i, start: unit.start, error });
-            missing.push(i);
-            sink.reset();
-            pushed = 0;
-            tail = null;
-            continue;
-        }
-        while (pushed - sink.processed() > MAX_AHEAD_S) await Promise.race([sleep(250, signal), aborted]);
-        sink.pcm(unit.start, pcm);
-        pushed += total / SR;
-        pushedTotal += total / SR;
-        sink.progress(unit.end);
-    }
-    sink.flush();
+        sink.flush();
+    };
+    await Promise.all(L.map((_, i) => pusher(i)));
     const stats: VodStats = { pushedSeconds: pushedTotal, wallMs: Math.round(performance.now() - t0), units: n, missing, bytes };
-    logger.info("vod pushed {pushedSeconds} {wallMs} {units} {missing} {bytes}", { ...stats, missing: missing.length });
+    logger.info("vod pushed {pushedSeconds} {wallMs} {units} {missing} {bytes} {lanes}", { ...stats, missing: missing.length, lanes: lanes.length });
     return stats;
 }
 

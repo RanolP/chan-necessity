@@ -1,6 +1,8 @@
 // Run: node src/live-caught/engine/parity.check.ts [--horizon=60|inf] [dbDir] [pcm.f32] [model.onnx]
 // --horizon (or LC_HORIZON) sets the pipeline's rolling window in seconds; default inf = keep everything.
 // Also reports a "now" check: at every 2 s timeline emission, the song shown at the frontier vs the reference.
+// --chunks=N [--lead=60] also analyses the slice as N chunks, each with lead-in from the one before and in its own
+// Pipeline, stitches them like the page's worker pool does (../stitch.ts), and compares against the reference and the single stream.
 // Needs engine-dev/live-caught/golden (scripts/reference_lcvt1.py) and a local copy of the lcvt1 DB.
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -11,6 +13,7 @@ import { Lcvt1Db } from "./lcvt1.ts";
 import { parseNpy, readNpz } from "./npz.ts";
 import { Pipeline } from "./pipeline.ts";
 import type { Segment } from "../protocol.ts";
+import { stitch } from "../stitch.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const G = join(root, "engine-dev/live-caught/golden");
@@ -18,6 +21,8 @@ const flags = process.argv.slice(2).filter((a) => a.startsWith("--"));
 const args = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 const hz = (flags.find((a) => a.startsWith("--horizon="))?.slice(10) ?? process.env.LC_HORIZON ?? "inf").toLowerCase();
 const horizonS = hz === "inf" ? Infinity : Number(hz);
+const chunks = Number(flags.find((a) => a.startsWith("--chunks="))?.slice(9) ?? 0);
+const leadS = Number(flags.find((a) => a.startsWith("--lead="))?.slice(7) ?? 60);
 const dbDir = args[0] ?? process.env.LC_DB;
 const pcmPath = args[1] ?? join(G, "slice_2400_1500.f32");
 const modelPath = args[2] ?? join(root, "engine-dev/live-caught/model/release_singing_uint8.onnx");
@@ -29,10 +34,11 @@ const pcm = new Float32Array(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byte
 const dur = pcm.length / SAMPLE_RATE;
 const ref = JSON.parse(readFileSync(join(G, "ref_lcvt1.json"), "utf8"));
 
-const db = await Lcvt1Db.open(async (path, range) => {
+const openDb = () => Lcvt1Db.open(async (path, range) => {
     const b = bytes(join(dbDir, path));
     return range ? b.subarray(range[0], range[0] + range[1]) : b;
 });
+const db = await openDb();
 
 const inner = await createEncoder(bytes(modelPath));
 const got: Encoded[] = [];
@@ -206,6 +212,73 @@ console.log(`timeline() per call  first10 median ${q(tlMs.slice(0, 10).sort((a, 
 console.log(`per 2 s hop          median ${q(hopMs, 0.5).toFixed(0)} ms, p95 ${q(hopMs, 0.95).toFixed(0)} ms, max ${hopMs[hopMs.length - 1]!.toFixed(0)} ms`);
 console.log(`encoder per shingle  median ${q(encMs, 0.5).toFixed(1)} ms, p95 ${q(encMs, 0.95).toFixed(1)} ms`);
 console.log(`total                ${(totalMs / 1000).toFixed(1)} s for ${dur.toFixed(0)} s of audio`);
+if (chunks > 1) {
+    const labelOf = (x: { label: string; songId?: string }) => (x.label === "song" ? x.songId! : x.label);
+    const lanes = [];
+    const tChunk = performance.now();
+    for (let i = 0; i < chunks; i++) {
+        const keepStart = Math.floor((i * dur) / chunks / 4) * 4;
+        const keepEnd = i === chunks - 1 ? Infinity : Math.floor(((i + 1) * dur) / chunks / 4) * 4;
+        const from = Math.max(0, keepStart - leadS);
+        const part = pcm.subarray(from * SAMPLE_RATE, Math.min(pcm.length, Number.isFinite(keepEnd) ? keepEnd * SAMPLE_RATE : pcm.length));
+        const p = new Pipeline({ db: await openDb(), encoder: inner, artists: new Map(), horizonS });
+        for (let a = 0; a < part.length; a += HOP) {
+            await p.push(part.subarray(a, Math.min(part.length, a + HOP)));
+            await p.timeline();
+        }
+        await p.flush();
+        const t = await p.timeline();
+        if (process.env.LC_DUMP) console.log("raw", i, JSON.stringify(t.segments.map((x) => [x.start_s, x.end_s, x.label, x.songId?.slice(0, 6)])));
+        lanes.push({ origin: from, keepStart, keepEnd, segments: t.segments, frozen: [] });
+        console.log(`chunk ${i}: keep [${keepStart}, ${keepEnd}) analysed from ${from} s, ${t.segments.length} segments`);
+    }
+    const st = stitch(lanes);
+    const sh = st.map((x) => ({ ...x, label: labelOf(x) }));
+    let ag = 0;
+    let agSingle = 0;
+    for (let i = 0; i < N; i++) {
+        const t = i / 10 + 0.05;
+        if (labelAt(want, t) === labelAt(sh, t)) ag++;
+        if (labelAt(have, t) === labelAt(sh, t)) agSingle++;
+    }
+    const cids = ids(sh);
+    const cb: string[] = [];
+    const cs: number[] = [];
+    const ce: number[] = [];
+    for (const r of want) {
+        if (r.label === "not_singing") continue;
+        const m = sh.filter((h) => h.label === r.label && h.end_s > r.start_s && h.start_s < r.end_s).sort((a, b) => b.end_s - b.start_s - (a.end_s - a.start_s))[0];
+        if (!m) { cb.push(`${r.label.slice(0, 8)} missing`); continue; }
+        cs.push(Math.abs(m.start_s - r.start_s));
+        ce.push(Math.abs(m.end_s - r.end_s));
+        cb.push(`${r.label.slice(0, 8)} start ${(m.start_s - r.start_s).toFixed(1)} end ${(m.end_s - r.end_s).toFixed(1)}`);
+    }
+    // segments the chunk edges cut: how their stitched edges differ from the single stream's
+    const edges = lanes.slice(1).map((l) => l.keepStart);
+    const cutRows: string[] = [];
+    for (const e of edges) {
+        const a = have.find((h) => h.start_s < e && h.end_s > e);
+        const b = sh.find((h) => h.start_s < e + 0.01 && h.end_s > e - 0.01 && h.label === a?.label);
+        cutRows.push(`edge ${e}s: single ${a ? `${a.label.slice(0, 8)} [${a.start_s}, ${a.end_s}]` : "none"}; chunked ${b ? `${b.label.slice(0, 8)} [${b.start_s}, ${b.end_s}]` : "none"}`);
+    }
+    let worstEdge = 0;
+    for (const h of have) {
+        if (h.label === "not_singing") continue;
+        const m = sh.filter((x) => x.label === h.label && x.end_s > h.start_s && x.start_s < h.end_s)[0];
+        if (m) worstEdge = Math.max(worstEdge, Math.abs(m.start_s - h.start_s), Math.abs(m.end_s - h.end_s));
+    }
+    console.log(`-- chunked: ${chunks} chunks, lead-in ${leadS} s, horizon ${horizonS}, ${((performance.now() - tChunk) / 1000).toFixed(1)} s`);
+    console.log(`chunked segments     ${sh.length} (single stream ${have.length})`);
+    console.log(`chunked vs reference ${((100 * ag) / N).toFixed(2)}% on a 0.1 s grid; song ids ${cids.join() === ids(want).join() ? "identical" : "DIFFER"} ts=[${cids.map((x) => x.slice(0, 8))}]`);
+    console.log(`chunked vs single    ${((100 * agSingle) / N).toFixed(2)}% on a 0.1 s grid; worst song edge diff ${worstEdge.toFixed(2)} s`);
+    console.log(`chunked boundary err start max ${Math.max(0, ...cs).toFixed(2)} s, end max ${Math.max(0, ...ce).toFixed(2)} s  [${cb.join("; ")}]`);
+    for (const r of cutRows) console.log(r);
+    if (process.env.LC_DUMP) for (const x of st) console.log("chunked", x.start_s, x.end_s, x.label, x.songId?.slice(0, 8), x.songPos_s);
+    if (cids.join() !== ids(want).join() || (100 * ag) / N < 99) {
+        console.log("CHUNKED PARITY FAIL");
+        process.exitCode = 1;
+    }
+}
 if ((100 * agree) / N < 99 || !idsOk || posWorst > 1 || cosMin < 0.999) {
     console.log("PARITY FAIL");
     process.exitCode = 1;

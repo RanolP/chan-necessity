@@ -9,7 +9,7 @@ import { httpSource } from "../engine/http-source.ts";
 import { Lcvt1Db, parseArtists } from "../engine/lcvt1.ts";
 import { Pipeline } from "../engine/pipeline.ts";
 import { SAMPLE_RATE } from "../engine/cqt.ts";
-import type { FromWorker, LoadMessage, ToWorker } from "../protocol.ts";
+import type { FromWorker, LoadMessage, TimelineMessage, ToWorker } from "../protocol.ts";
 
 const post = (m: FromWorker) => self.postMessage(m);
 
@@ -30,6 +30,8 @@ function configureWorkerLogging(level: LoadMessage["logLevel"]): void {
 const logger = getLogger(["live-caught", "worker"]);
 const HOP_SAMPLES = 2 * SAMPLE_RATE;
 let pipeline: Pipeline | null = null;
+let epoch = 0;
+const timeline = async (p: Pipeline): Promise<TimelineMessage> => ({ ...(await p.timeline()), epoch });
 const yieldTurn = () => new Promise<void>((r) => setTimeout(r, 0));
 
 async function load(m: LoadMessage): Promise<void> {
@@ -53,7 +55,7 @@ async function pushPcm(pcm: Float32Array): Promise<void> {
     if (!p) throw new Error("pcm before load");
     for (let at = 0; at < pcm.length; at += HOP_SAMPLES) {
         await p.push(pcm.subarray(at, at + HOP_SAMPLES));
-        post(await p.timeline());
+        post(await timeline(p));
         await yieldTurn();
     }
 }
@@ -69,12 +71,13 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
                 case "pcm":
                     return pushPcm(m.pcm);
                 case "reset":
+                    epoch++;
                     pipeline?.reset();
                     return;
                 case "flush": {
                     if (!pipeline) return;
                     await pipeline.flush();
-                    post(await pipeline.timeline());
+                    post(await timeline(pipeline));
                     return;
                 }
             }

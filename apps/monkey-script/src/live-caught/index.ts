@@ -28,20 +28,46 @@ import { createTap, type Tap } from "./live.ts";
 import type { FromWorker, LoadMessage, Segment, ToWorker } from "./protocol.ts";
 import { isEnabled, SETTING_EVENT } from "./setting.ts";
 import { createUi, segmentLabel } from "./ui.ts";
-import { planVod, runVod, VodUnavailable, type VodStats } from "./vod.ts";
+import { shift, stitch, type LaneTimeline } from "./stitch.ts";
+import { planLanes, planVod, runVod, VodUnavailable, type VodPlan, type VodStats } from "./vod.ts";
 import { workerSource } from "./worker-source.ts";
 
 const logger = getLogger(["live-caught"]);
 const KEY_LOG_LEVEL = "dev.logLevel";
+
+/** Seconds of the chunk before a worker's own that it analyses too, so a song in progress is locked before the chunk starts. */
+const LEAD_S = 60;
+/** What one worker is assumed to manage in the browser (x realtime), and how long a whole VOD should take. */
+const ASSUMED_SPEED = 20;
+const TARGET_S = 45;
+const MIN_CHUNK_S = 300;
+
+/** One analysis worker and the timeline it has reported. */
+interface Lane {
+    worker: Worker;
+    ready: boolean;
+    /** Resets issued to the worker; its timelines of an older epoch are stale. */
+    epoch: number;
+    tl: LaneTimeline;
+    /** The next pcm starts a new stretch (the first, or after a reset): its t0 becomes the origin. */
+    needOrigin: boolean;
+    processed: number;
+    final: boolean;
+}
 
 type Route = { kind: "live" | "vod"; id: string };
 interface Session {
     key: string;
     route: Route;
     abort: AbortController;
+    /** The first lane's worker: the one live (and the fallback) feeds. */
     worker: Worker | null;
+    lanes: Lane[];
     ready: boolean;
     segments: Segment[];
+    /** The lanes' timelines changed since `segments` was stitched. */
+    stale: boolean;
+    startedAt: number;
     /** Seconds the worker has processed since its last reset. */
     processed: number;
     tap: Tap | null;
@@ -63,7 +89,7 @@ function routeOf(): Route | null {
 {
     const ui = createUi();
     let current: Session | null = null;
-    const post = (s: Session, m: ToWorker, transfer: Transferable[] = []) => s.worker?.postMessage(m, transfer);
+    const post = (s: Session, m: ToWorker, transfer: Transferable[] = [], lane?: Lane) => (lane?.worker ?? s.worker)?.postMessage(m, transfer);
     const video = () => cbAudio.playerVideo();
     const seekTo = (t: number) => {
         const v = video();
@@ -72,6 +98,10 @@ function routeOf(): Route | null {
 
     function render(s: Session) {
         if (current !== s) return;
+        if (s.stale) {
+            s.segments = stitch(s.lanes.map((l) => l.tl));
+            s.stale = false;
+        }
         // The timeline's tail is a few seconds of not_singing until more audio
         // settles it, so a song that ended within 10 s still counts as current.
         if (s.route.kind === "live") ui.label(segmentLabel(s.segments.findLast((seg) => seg.label !== "not_singing" && seg.end_s >= s.processed - 10), s.captured));
@@ -84,18 +114,25 @@ function routeOf(): Route | null {
     }
     const setStatus = (s: Session, text: string | null) => current === s && ui.status(text);
 
-    function onWorkerMessage(s: Session, m: FromWorker, onReady: () => void, onError: (e: Error) => void) {
+    function onWorkerMessage(s: Session, lane: Lane, m: FromWorker, onReady: () => void, onError: (e: Error) => void, onFinal: () => void) {
         switch (m.type) {
             case "ready":
-                s.ready = true;
+                lane.ready = true;
                 logger.info("worker ready {songs}", { songs: m.songs });
                 onReady();
                 break;
             case "timeline":
-                s.segments = m.segments;
-                s.processed = m.processed;
-                render(s);
-                if (m.final && s.route.kind === "vod" && !s.note) setStatus(s, null);
+                if (m.epoch !== lane.epoch) break; // audio from before a reset
+                lane.tl.segments = m.segments;
+                lane.processed = m.processed;
+                s.stale = true;
+                if (s.lanes.length === 1) s.processed = m.processed;
+                // a VOD is drawn by the one-second clock; live shows each timeline at once
+                if (s.route.kind === "live" || m.final) render(s);
+                if (m.final) {
+                    lane.final = true;
+                    onFinal();
+                }
                 break;
             case "error":
                 logger.error("worker error {message}", { message: m.message });
@@ -107,9 +144,47 @@ function routeOf(): Route | null {
         }
     }
 
+    /** Starts one analysis worker; resolves when it has loaded the model and the DB. */
+    function spawnLane(s: Session, assets: { model: ArrayBuffer; dbBase: string; artistsUrl: string }, keepStart: number, keepEnd: number, onFinal: () => void): { lane: Lane; ready: Promise<void> } {
+        const { signal } = s.abort;
+        const url = URL.createObjectURL(new Blob([workerSource()], { type: "text/javascript" }));
+        const worker = new Worker(url, { type: "module" });
+        URL.revokeObjectURL(url);
+        const lane: Lane = { worker, ready: false, epoch: 0, tl: { origin: 0, keepStart, keepEnd, segments: [], frozen: [] }, needOrigin: true, processed: 0, final: false };
+        const ready = new Promise<void>((resolve, reject) => {
+            worker.onmessage = (ev: MessageEvent<FromWorker>) => onWorkerMessage(s, lane, ev.data, resolve, reject, onFinal);
+            worker.onerror = (ev) => reject(new Error(ev.message || "worker crashed"));
+        });
+        // every worker gets its own copy of the model
+        const load: LoadMessage = { type: "load", model: assets.model.slice(0), dbBase: assets.dbBase, artistsUrl: assets.artistsUrl, wasmBase: WASM_BASE, logLevel: toLogLevel(GM_getValue(KEY_LOG_LEVEL)) };
+        worker.postMessage(load satisfies ToWorker);
+        void signal;
+        return { lane, ready };
+    }
+
+    /** How many workers a recording of `duration` seconds gets. */
+    function laneCount(duration: number): number {
+        const cores = Math.max(1, (navigator.hardwareConcurrency || 4) - 2);
+        const need = Math.ceil(duration / (TARGET_S * ASSUMED_SPEED));
+        return Math.max(1, Math.min(cores, need, Math.floor(duration / MIN_CHUNK_S)));
+    }
+
     async function boot(s: Session) {
         const { signal } = s.abort;
         setStatus(s, "곡 인식 준비 중");
+        // the VOD's playlist is read while the model and the engine load
+        const planned: Promise<{ plan: VodPlan } | { reason: string } | null> =
+            s.route.kind === "vod"
+                ? planVod(s.route.id, signal).then(
+                      (plan) => ({ plan }),
+                      (error) => {
+                          if (signal.aborted) return null;
+                          const reason = error instanceof VodUnavailable ? error.message : error instanceof Error ? error.message : String(error);
+                          logger.warn("vod audio unavailable, analysing what plays {reason}", { reason });
+                          return { reason };
+                      },
+                  )
+                : Promise.resolve(null);
         const result = await loadAssets((name, loaded, total) => {
             const mb = (n: number) => (n / 1048576).toFixed(n > 1048576 * 10 ? 0 : 1);
             setStatus(s, total ? `곡 인식 자료 받는 중 (${name} ${mb(loaded)}/${mb(total)}MB)` : `곡 인식 자료 받는 중 (${name} ${mb(loaded)}MB)`);
@@ -120,73 +195,100 @@ function routeOf(): Route | null {
             logger.warn("assets unavailable {error}", { error: result.error });
             return;
         }
-        const url = URL.createObjectURL(new Blob([workerSource()], { type: "text/javascript" }));
-        const worker = new Worker(url, { type: "module" });
-        URL.revokeObjectURL(url);
-        s.worker = worker;
-        const ready = new Promise<void>((resolve, reject) => {
-            worker.onmessage = (ev: MessageEvent<FromWorker>) => onWorkerMessage(s, ev.data, resolve, reject);
-            worker.onerror = (ev) => reject(new Error(ev.message || "worker crashed"));
-        });
-        const { model, dbBase, artistsUrl } = result.assets;
-        const load: LoadMessage = { type: "load", model, dbBase, artistsUrl, wasmBase: WASM_BASE, logLevel: toLogLevel(GM_getValue(KEY_LOG_LEVEL)) };
+        const outcome = await planned;
+        if (signal.aborted) return;
+        const plan = outcome && "plan" in outcome ? outcome.plan : null;
+        const ranges = plan ? planLanes(plan, laneCount(plan.duration), LEAD_S) : null;
         setStatus(s, "곡 인식 엔진 시작 중");
-        post(s, load, [model]);
+        let finals!: () => void;
+        const allFinal = new Promise<void>((r) => (finals = r));
+        const onFinal = () => s.lanes.every((l) => l.final) && finals();
+        const spawned = (ranges ?? [null]).map((r) =>
+            spawnLane(s, result.assets, r && plan ? plan.units[r.keepFrom].start : 0, r && plan ? (r.to >= plan.units.length ? Infinity : plan.units[r.to].start) : Infinity, onFinal),
+        );
+        s.lanes = spawned.map((x) => x.lane);
+        s.worker = s.lanes[0].worker;
         try {
-            await Promise.race([ready, new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true }))]);
+            await Promise.race([Promise.all(spawned.map((x) => x.ready)), new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError")), { once: true }))]);
         } catch (error) {
             if (signal.aborted) return;
             setStatus(s, "곡 인식 엔진을 시작하지 못했습니다");
             logger.error("worker failed to load {error}", { error });
             return;
         }
+        s.ready = true;
         setStatus(s, null);
-        if (s.route.kind === "vod") {
-            const fallback = await vodFull(s);
+        if (plan && ranges) {
+            const fallback = await vodFull(s, plan, ranges, allFinal);
             if (fallback === null || signal.aborted) return;
             s.note = fallback;
-        }
+        } else if (outcome && "reason" in outcome) s.note = outcome.reason;
         followPlayback(s);
     }
 
-    // The whole recording; returns null when done (or aborted), or the reason
-    // it could not be had.
-    async function vodFull(s: Session): Promise<string | null> {
+    // The whole recording, split over the session's workers; returns null when
+    // done (or aborted), or the reason it could not be had.
+    async function vodFull(s: Session, plan: VodPlan, ranges: ReturnType<typeof planLanes>, allFinal: Promise<void>): Promise<string | null> {
         const { signal } = s.abort;
-        let plan;
-        try {
-            plan = await planVod(s.route.id, signal);
-        } catch (error) {
-            if (signal.aborted) return null;
-            const reason = error instanceof VodUnavailable ? error.message : error instanceof Error ? error.message : String(error);
-            logger.warn("vod audio unavailable, analysing what plays {reason}", { reason });
-            return reason;
-        }
         s.duration = plan.duration;
         const total = Math.ceil(plan.duration / 60);
+        const own = ranges.map((r) => plan.units[r.to - 1].end - plan.units[r.keepFrom].start);
+        const done = ranges.map(() => 0);
+        let lastStatus = 0;
         let stats: VodStats;
         try {
             stats = await runVod(
                 plan,
-                {
-                    pcm: (t0, pcm) => post(s, { type: "pcm", t0, pcm }, [pcm.buffer]),
-                    reset: () => {
-                        post(s, { type: "reset" });
-                        s.processed = 0;
+                ranges,
+                s.lanes.map((lane, i) => ({
+                    pcm: (t0, pcm) => {
+                        if (lane.needOrigin) {
+                            lane.tl.origin = t0;
+                            lane.needOrigin = false;
+                        }
+                        post(s, { type: "pcm", t0, pcm }, [pcm.buffer], lane);
                     },
-                    flush: () => post(s, { type: "flush" }),
-                    processed: () => s.processed,
-                    progress: (sec) => setStatus(s, `분석 ${Math.min(Math.floor(sec / 60), total)}/${total}분`),
-                },
+                    reset: () => {
+                        // what the worker has found so far stays; it starts over from the next audio
+                        lane.tl.frozen.push(...lane.tl.segments.map((x) => shift(x, lane.tl.origin)));
+                        lane.tl.segments = [];
+                        lane.needOrigin = true;
+                        lane.epoch++;
+                        lane.processed = 0;
+                        s.stale = true;
+                        post(s, { type: "reset" }, [], lane);
+                    },
+                    flush: () => post(s, { type: "flush" }, [], lane),
+                    processed: () => lane.processed,
+                    progress: (sec) => {
+                        done[i] = Math.max(0, Math.min(own[i], sec - plan.units[ranges[i].keepFrom].start));
+                        const now = performance.now();
+                        if (now - lastStatus < 250) return;
+                        lastStatus = now;
+                        setStatus(s, `분석 ${Math.min(Math.floor(done.reduce((x, y) => x + y, 0) / 60), total)}/${total}분`);
+                    },
+                })),
                 signal,
             );
         } catch (error) {
             if (signal.aborted) return null;
             logger.error("vod run failed {error}", { error });
+            dropExtraLanes(s);
             return error instanceof Error ? error.message : String(error);
         }
-        window.dispatchEvent(new CustomEvent("cb-live-caught-vod-done", { detail: stats }));
+        setStatus(s, `분석 마무리 중 (${total}분)`);
+        await Promise.race([allFinal, new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(signal.reason), { once: true }))]).catch(() => {});
+        if (signal.aborted) return null;
+        render(s);
+        setStatus(s, null);
+        window.dispatchEvent(new CustomEvent("cb-live-caught-vod-done", { detail: { ...stats, lanes: ranges.length, sinceStartMs: Math.round(performance.now() - s.startedAt) } }));
         return null;
+    }
+
+    // Playback-following (live, the fallback) feeds one worker.
+    function dropExtraLanes(s: Session) {
+        for (const l of s.lanes.slice(1)) l.worker.terminate();
+        s.lanes = s.lanes.slice(0, 1);
     }
 
     // Live, or a VOD whose audio could not be fetched: what plays is analysed.
@@ -207,10 +309,19 @@ function routeOf(): Route | null {
             },
         );
         s.tap = tap;
+        dropExtraLanes(s);
+        const lane = s.lanes[0];
         const restart = () => {
             s.segments = [];
             s.processed = 0;
             s.captured = baseNow();
+            lane.epoch++;
+            lane.tl.segments = [];
+            lane.tl.frozen = [];
+            lane.tl.origin = 0;
+            lane.tl.keepStart = 0;
+            lane.tl.keepEnd = Infinity;
+            s.stale = false;
             post(s, { type: "reset" });
             tap.reset(s.captured);
             render(s);
@@ -240,6 +351,7 @@ function routeOf(): Route | null {
         if (!s) return;
         current = null;
         s.abort.abort();
+        for (const l of s.lanes) l.worker.terminate();
         s.worker?.terminate();
         s.tap?.stop();
         for (const d of s.detach) d();
@@ -253,7 +365,7 @@ function routeOf(): Route | null {
         if (current?.key === key) return;
         stop();
         if (!route || !key) return;
-        const s: Session = { key, route, abort: new AbortController(), worker: null, ready: false, segments: [], processed: 0, tap: null, captured: 0, duration: 0, note: null, detach: [] };
+        const s: Session = { key, route, abort: new AbortController(), worker: null, lanes: [], ready: false, stale: false, startedAt: performance.now(), segments: [], processed: 0, tap: null, captured: 0, duration: 0, note: null, detach: [] };
         current = s;
         ui.start();
         // The position in the song moves on its own between timelines.

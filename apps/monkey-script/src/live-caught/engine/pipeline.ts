@@ -265,7 +265,7 @@ export class Pipeline {
      * The whole timeline so far; the tail beyond the all-contexts frontier is provisional.
      * Only the window is finalized again: what ended before it is carried over from the last call.
      */
-    async timeline(): Promise<TimelineMessage> {
+    async timeline(): Promise<Omit<TimelineMessage, "epoch">> {
         const dur = this.processed;
         const first = this.chosen.off;
         const from = first * HOP_S;

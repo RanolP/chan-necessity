@@ -78,6 +78,8 @@ export interface TimelineMessage {
     /** Seconds of audio processed so far. */
     processed: number;
     final: boolean;
+    /** Counts the resets the worker has seen; a timeline of an older epoch is stale. */
+    epoch: number;
 }
 export interface ErrorMessage {
     type: "error";
