@@ -398,19 +398,23 @@ const logger = getLogger(["split-view"]);
             });
             closeMenu.observe(aside, { childList: true, subtree: true });
         };
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "cb-chat-rules";
+        button.style.cssText = "width: 28px; height: 28px;";
+        button.setAttribute("aria-label", RULES);
+        button.title = RULES;
+        button.innerHTML = ICON;
+        button.addEventListener("click", () => void open());
+        // Opening 후원하기 unmounts the row's donation group; closing it, React
+        // puts the group back right before the send button, i.e. after this
+        // one. So the one button is moved back, never made again.
         const place = () => {
             const send = document.querySelector<HTMLElement>(SEND);
-            if (!send || send.previousElementSibling?.classList.contains("cb-chat-rules")) return;
-            const button = document.createElement("button");
-            button.type = "button";
+            if (!send || send.previousElementSibling === button) return;
             // Drawn like the icon buttons of the same row (후원하기's two).
             const twin = send.parentElement?.querySelector<HTMLButtonElement>('button[aria-haspopup="true"][style*="28px"]');
-            button.className = `${twin?.className ?? ""} cb-chat-rules`;
-            button.style.cssText = "width: 28px; height: 28px;";
-            button.setAttribute("aria-label", RULES);
-            button.title = RULES;
-            button.innerHTML = ICON;
-            button.addEventListener("click", () => void open());
+            if (twin) button.className = `${twin.className} cb-chat-rules`;
             send.before(button);
         };
         place();
