@@ -68,6 +68,16 @@ export interface Segment {
     songPos_s?: number;
     /** Key shift against the reference, in semitones. */
     semitone?: number;
+    /** Length of the reference arrangement `songPos_s` is measured on, seconds. */
+    refDur_s?: number;
+    /** Every title the work is known by (original first, then translations). */
+    titles?: string[];
+    /**
+     * Position in the reference arrangement where the singing starts, when the
+     * segment begins near the song's start (seconds). Picks the lyric version
+     * whose first line is timed to this recording's intro.
+     */
+    vocalPos_s?: number;
 }
 export interface ReadyMessage {
     type: "ready";

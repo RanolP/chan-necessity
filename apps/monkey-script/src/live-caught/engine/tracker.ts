@@ -82,6 +82,8 @@ export interface SongSpan {
     hits: number;
     /** position in the reference song at `startS`, seconds */
     songPosS: number;
+    /** length of the reference arrangement `songPosS` is measured on, seconds (absent when unknown) */
+    arrDurS?: number;
 }
 
 interface Active {
@@ -280,6 +282,11 @@ export class FinalizeCache {
 
 const CTX_F = 400;
 
+/** The `t - offsetS` samples of the take being tracked, kept across the rolling window's trim. */
+export interface PosHistory {
+    samples(songId: string, aid: number): readonly number[] | undefined;
+}
+
 /**
  * Merge locked windows, walk each span backwards along its slope-1 diagonal, apply
  * hold hysteresis and snap the ends. Mutates `obs`; pass copies. `cqt` starts at absolute
@@ -294,6 +301,7 @@ export function finalizeSegments(
     cache: FinalizeCache,
     cfg: TrackerConfig = V060_CONFIG,
     cqtBase = 0,
+    posHist?: PosHistory,
 ): SongSpan[] {
     const n = obs.length;
     const detected: boolean[] = [];
@@ -449,7 +457,12 @@ export function finalizeSegments(
         const t0s = pts
             .filter((p) => p.aid === mainAid && p.offsetS >= cfg.interiorMinOffsetS && p.peakZ >= cfg.interiorMinPeakZ)
             .map((p) => p.startS - p.offsetS);
-        const tZero = t0s.length ? median(t0s) : null;
+        // The window holds only its last minute. The median is taken over the
+        // take's samples carried across the trim: a song's repeated section
+        // can put a few observations on a second diagonal ~100 s away, and a
+        // short window would let those move the position of a song already placed.
+        const carried = posHist?.samples(sid, mainAid);
+        const tZero = carried?.length ? median([...carried]) : t0s.length ? median(t0s) : null;
 
         const loStart = obs[lo]!.startS;
         const hiStart = obs[hi]!.startS;
@@ -457,6 +470,8 @@ export function finalizeSegments(
         const segStart =
             tZero !== null && loStart - 10 <= tZero && tZero <= loStart + 14 ? Math.max(prevSegEnd, tZero) : Math.max(prevSegEnd, loStart + 4);
         const rMain = db.track(mainAid);
+        // The timeline `songPosS` is measured on: the arrangement `tZero` came from, else the first observation's.
+        const rPos = tZero !== null ? rMain : db.track(obs[lo]!.aid);
         let segEnd = hiEnd;
         if (tZero !== null && rMain) {
             const refEnd = tZero + rMain.t / TRACK_FPS;
@@ -472,6 +487,7 @@ export function finalizeSegments(
             semitone: medKey,
             hits: pts.length,
             songPosS: Math.max(0, round(segStart - (tZero ?? obs[lo]!.startS - obs[lo]!.offsetS), 1)),
+            arrDurS: rPos ? round(rPos.t / TRACK_FPS, 1) : undefined,
         });
     }
     return out;

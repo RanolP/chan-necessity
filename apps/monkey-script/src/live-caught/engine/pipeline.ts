@@ -5,11 +5,11 @@ import { CqtStream, N_BINS, SAMPLE_RATE, FPS } from "./cqt.ts";
 import { type Encoder, EMB_DIM, HOP_F, SHINGLE_F, shingleCount, shingleInput } from "./encoder.ts";
 import { type AlignJob, type Aligner, scoreAt } from "./gpu-align.ts";
 import type { AlignmentScore } from "./stage2.ts";
-import { type Lcvt1Db, SONG_AID_STRIDE, displayArtist, displayTitle } from "./lcvt1.ts";
+import { type Lcvt1Db, SONG_AID_STRIDE, allTitles, displayArtist, displayTitle } from "./lcvt1.ts";
 import { FeatureStore } from "./features.ts";
 import { NOT_SINGING, type Piece, UNKNOWN, refineBatch } from "./refine.ts";
 import { type Track, extractMultisignal } from "./signals.ts";
-import { finalTimeline, smoothSinging, type SongRange } from "./singing.ts";
+import { finalTimeline, HOP_S as SING_HOP_S, STEP_SHIFT_S, smoothSinging, type SongRange } from "./singing.ts";
 import {
     type Candidate,
     FinalizeCache,
@@ -19,7 +19,7 @@ import {
     V060_CONFIG,
     finalizeSegments,
 } from "./tracker.ts";
-import { round } from "./util.ts";
+import { median, round } from "./util.ts";
 
 /** Context length (s) and shingles per window, shortest first (the pick order). */
 const CTX = [
@@ -36,6 +36,10 @@ const SETTLE_MARGIN_S = 10;
 export const FEATURE_S = 600;
 /** Seconds of recent state a pipeline keeps by default; a song is at most about 10 minutes, a lock needs about 12 s. */
 export const HORIZON_S = 60;
+/** A take's position samples stop carrying over after this long without an observation of the same arrangement. */
+const POS_TAKE_GAP_S = 20;
+/** The singing-onset hint is only meaningful when the segment starts this close to the song's start (s). */
+const VOCAL_HINT_MAX_POS_S = 15;
 
 /** An array addressed by absolute index whose head can be dropped. */
 class Rolling<T> {
@@ -106,6 +110,8 @@ export class Pipeline {
     private out: Segment[] = [];
     private cache = new FinalizeCache();
     private flushed = false;
+    /** `t - offsetS` samples per song arrangement for the take being heard, kept across the window trim. */
+    private posHist = new Map<string, { firstT: number; t: number; samples: number[] }>();
     /** What a hop-by-hop run would have seen of the audio at the hop being replayed (bulk mode). */
     private view: { samples: number; frames: number } | null = null;
     /** Steps of each context a hop-by-hop run would have finished by now; the rest are computed ahead. */
@@ -157,6 +163,7 @@ export class Pipeline {
         this.committedS = 0;
         this.features.reset();
         this.cache.clear();
+        this.posHist.clear();
         this.flushed = false;
         this.view = null;
         this.vis = CTX.map(() => Infinity);
@@ -249,8 +256,32 @@ export class Pipeline {
         const all = Math.min(...CTX.map((_, k) => this.visLen(k)));
         while (this.chosen.length < all) {
             const i = this.chosen.length;
-            this.chosen.push(structuredClone(this.pick(i)));
+            const o = this.pick(i);
+            this.notePos(o);
+            this.chosen.push(structuredClone(o));
         }
+    }
+
+    /** Keeps the position samples of the ongoing take; a new take starts after a gap. */
+    private notePos(o: Observation): void {
+        if (!o.songId || o.offsetS < V060_CONFIG.interiorMinOffsetS || o.peakZ < V060_CONFIG.interiorMinPeakZ) return;
+        const key = `${o.songId}:${o.aid}`;
+        const h = this.posHist.get(key);
+        if (h && o.startS - h.t <= POS_TAKE_GAP_S) {
+            h.t = o.startS;
+            h.samples.push(o.startS - o.offsetS);
+        } else this.posHist.set(key, { firstT: o.startS, t: o.startS, samples: [o.startS - o.offsetS] });
+    }
+
+    /** The take's median position offset (`t - offsetS`) when its history overlaps `[startS, endS]`. */
+    private takeTZero(songId: string, startS: number, endS: number): number | null {
+        let best: { n: number; tz: number } | null = null;
+        for (const [key, h] of this.posHist) {
+            if (!key.startsWith(`${songId}:`)) continue;
+            if (h.t < startS - 30 || h.firstT > endS + 10) continue;
+            if (!best || h.samples.length > best.n) best = { n: h.samples.length, tz: median(h.samples) };
+        }
+        return best ? best.tz : null;
     }
 
     /** Drops everything older than the horizon behind the newest processed time. */
@@ -430,7 +461,9 @@ export class Pipeline {
         for (const o of obs)
             if (o.tracked || (o.peakZ >= cfg.confirmLockPeakZ && o.score >= cfg.confirmLockScore)) songs.add(Math.floor(o.aid / SONG_AID_STRIDE));
         await this.db.ensureSongs(songs);
-        const spans = finalizeSegments(obs, this.dbRef(), this.cqt.data, this.view?.frames ?? this.cqt.frames, this.cache, cfg, this.cqt.base);
+        const spans = finalizeSegments(obs, this.dbRef(), this.cqt.data, this.view?.frames ?? this.cqt.frames, this.cache, cfg, this.cqt.base, {
+            samples: (songId, aid) => this.posHist.get(`${songId}:${aid}`)?.samples,
+        });
         // The window's oldest half is only context for the spans and the singing states (a lock needs
         // a dozen seconds of hits); what is before `freeze` stays as the last call reported it.
         const freeze = first > 0 ? from + Math.floor(this.horizonS / 2 / HOP_S) * HOP_S : 0;
@@ -439,14 +472,26 @@ export class Pipeline {
             if (s.start_s >= freeze) break;
             frozen.push({ ...s, end_s: Math.min(s.end_s, freeze) });
         }
+        const sung = smoothSinging(this.sing.items);
         const ranges = finalTimeline(
             spans.map((s): SongRange => ({ startS: s.startS, endS: s.endS, songId: s.songId })),
-            smoothSinging(this.sing.items),
+            sung,
             dur,
             undefined,
             this.sing.off,
             from,
         );
+        /** Arrangement position where the singing starts, for a segment that starts near the song's start. */
+        const vocalPosAt = (span: SongSpan | undefined, startS: number, endS: number): number | undefined => {
+            if (!span || span.songPosS === undefined || span.songPosS > VOCAL_HINT_MAX_POS_S) return undefined;
+            for (let i = 0; i < sung.length; i++) {
+                const t = (i + this.sing.off) * SING_HOP_S + STEP_SHIFT_S;
+                if (t < startS) continue;
+                if (t > endS) break;
+                if (sung[i]) return round(span.songPosS + (t - startS), 1);
+            }
+            return undefined;
+        };
         const bySpan = new Map<string, SongSpan>(spans.map((s) => [`${s.songId}@${s.startS}`, s]));
         const segments = ranges.map((r): Segment => {
             const start_s = round(r.start, 1);
@@ -464,6 +509,9 @@ export class Pipeline {
                 artist: w ? displayArtist(w, this.artists) : undefined,
                 songPos_s: span?.songPosS,
                 semitone: span?.semitone,
+                refDur_s: span?.arrDurS,
+                titles: w ? allTitles(w) : undefined,
+                vocalPos_s: vocalPosAt(span, start_s, end_s),
             };
         });
         // Join the frozen part to the fresh one; a song cut by the window keeps its earlier start and position.
@@ -484,6 +532,14 @@ export class Pipeline {
         this.out = tail;
         await this.commit(freeze, dur);
         const all = [...this.committed, ...this.out];
+        // A song's position is recomputed from its take's history, so a segment
+        // frozen while the take was still ambiguous moves onto the diagonal
+        // the later observations settle on (the full-history pipeline's median).
+        for (const seg of all) {
+            if (seg.label !== "song" || seg.songId === undefined || seg.songPos_s === undefined) continue;
+            const tz = this.takeTZero(seg.songId, seg.start_s, seg.end_s);
+            if (tz !== null) seg.songPos_s = Math.max(0, round(seg.start_s - tz, 1));
+        }
         const settledUntil = this.flushed ? dur : Math.max(0, HOP_S * this.chosen.length - SETTLE_MARGIN_S);
         return { type: "timeline", segments: all, settledUntil, processed: dur, final: this.flushed };
     }

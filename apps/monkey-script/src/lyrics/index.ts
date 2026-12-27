@@ -59,14 +59,15 @@ import { lookupLyrics } from "./source.ts";
         overlay.setLines(null);
         clearTimeout(missTimer);
         const title = n.song.title?.trim() ?? "";
-        if (!title) {
+        const titles = (n.song.titles?.length ? n.song.titles : [title]).map((t) => t.trim()).filter(Boolean);
+        if (!titles.length) {
             setStatus(null);
             return;
         }
         const ctrl = new AbortController();
         pending = ctrl;
         setStatus("가사 찾는 중");
-        void lookupLyrics({ title, artist: n.song.artist }, ctrl.signal).then((found) => {
+        void lookupLyrics({ titles, artist: n.song.artist, refDur: n.song.refDur_s, vocalPos: n.song.vocalPos_s }, ctrl.signal).then((found) => {
             if (lyricsKey !== key || ctrl.signal.aborted) return;
             overlay.setLines(found?.lines ?? null);
             if (found) {

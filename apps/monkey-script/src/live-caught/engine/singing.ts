@@ -126,4 +126,4 @@ export function finalTimeline(
     return fillGaps(rs, dur, from);
 }
 
-export { SING_THRESHOLD };
+export { SING_THRESHOLD, STEP_SHIFT_S, HOP_S };

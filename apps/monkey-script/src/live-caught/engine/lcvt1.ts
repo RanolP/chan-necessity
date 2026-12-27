@@ -523,6 +523,17 @@ export function displayTitle(w: SongWork): string {
     return w.id.slice(0, 8);
 }
 
+/** Every name the work has, original first, then the other languages' first titles. */
+export function allTitles(w: SongWork): string[] {
+    const out: string[] = [];
+    const add = (x: string | undefined) => {
+        if (x && !out.includes(x)) out.push(x);
+    };
+    add(firstText(w.title.original));
+    for (const v of Object.values(w.title)) add(firstText(v));
+    return out;
+}
+
 export function displayArtist(w: SongWork, names: Map<string, string>): string | undefined {
     const n = Object.keys(w.artists).flatMap((a) => (names.has(a) ? [names.get(a)!] : []));
     return n.length ? n.join(", ") : undefined;

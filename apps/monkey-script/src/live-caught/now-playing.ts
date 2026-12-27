@@ -12,6 +12,12 @@ export interface NowPlayingSong {
     artist?: string;
     /** Key shift against the reference recording, in semitones. */
     semitone?: number;
+    /** Length of the reference arrangement `songPos_s` is measured on, seconds. */
+    refDur_s?: number;
+    /** Every title the work is known by (original first, then translations). */
+    titles?: string[];
+    /** Arrangement position where the singing starts, when the segment begins near the song's start. */
+    vocalPos_s?: number;
     /** Media/capture second the segment starts at. */
     start_s: number;
     /** Position in the reference recording at `start_s`, seconds. */
@@ -37,6 +43,9 @@ export function songOf(seg: Segment | undefined): NowPlayingSong | null {
         title: seg.title,
         artist: seg.artist,
         semitone: seg.semitone,
+        refDur_s: seg.refDur_s,
+        titles: seg.titles,
+        vocalPos_s: seg.vocalPos_s,
         start_s: seg.start_s,
         songPos_s: seg.songPos_s,
     };
