@@ -1,12 +1,12 @@
 # chan-necessity
 
-A userscript for [CHZZK](https://chzzk.naver.com/) that adds the 1080p option the grid requirement hides, collects 통나무 파워 automatically, keeps live bookmarks and shows them on the VOD timeline, transcribes live audio into subtitles in the browser, and plays up to three channels side by side in a split view with per-column left/right panning.
+A userscript for [CHZZK](https://chzzk.naver.com/) that adds the 1080p option the grid requirement hides, collects 통나무 파워 automatically, keeps live bookmarks and shows them on the VOD timeline, transcribes live audio into subtitles in the browser, recognises the song being sung and fills in its karaoke lyrics, and plays up to three channels side by side in a split view with per-column left/right panning.
 
 Install it with [Violentmonkey](https://violentmonkey.github.io/) from https://ranolp.github.io/chan-necessity/chan-necessity.user.js; the site at https://ranolp.github.io/chan-necessity/ has the usage docs (Korean).
 
 ## Layout
 
-- `apps/monkey-script` builds the userscript with tsdown into one self-contained `dist/chan-necessity.user.js`. Each feature is its own module under `src/` (`deny-grid`, `auto-claim-logs`, `bookmarks`, `sound-panning`, `captions`, `split-view`, `clip-for-firefox`), and `src/shared/` holds the split-view context, the audio graph and the LogTape setup. The build type-checks with `tsc --noEmit` before bundling. The metadata block is generated from `userscript.config.ts`. The captions worker (`src/captions/worker/`) is bundled separately and inlined as a string, which the page starts from a Blob URL.
+- `apps/monkey-script` builds the userscript with tsdown into one self-contained `dist/chan-necessity.user.js`. Each feature is its own module under `src/` (`deny-grid`, `auto-claim-logs`, `bookmarks`, `sound-panning`, `captions`, `live-caught`, `lyrics`, `split-view`, `clip-for-firefox`), and `src/shared/` holds the split-view context, the audio graph and the LogTape setup. The build type-checks with `tsc --noEmit` before bundling. The metadata block is generated from `userscript.config.ts`. The captions worker (`src/captions/worker/`) is bundled separately and inlined as a string, which the page starts from a Blob URL.
 
 Every module logs through LogTape under the category `chan-necessity·<module>`, to the browser console at `info` and above. Set the script value `dev.logLevel` to `"debug"` (Violentmonkey: the script's Values tab) to see debug logs.
 - `apps/website` is the Astro Starlight site deployed to GitHub Pages by `.github/workflows/pages.yml`. Its build copies the built userscript to the site root, where `@updateURL` and `@downloadURL` point.

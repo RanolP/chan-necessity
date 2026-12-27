@@ -26,6 +26,7 @@ export default defineConfig({
                         { label: "클린봇 가림 보기", slug: "features/cleanbot-reveal" },
                         { label: "북마크와 다시보기 타임라인", slug: "features/bookmarks" },
                         { label: "실시간 자막", slug: "features/subtitles" },
+                        { label: "노래방 가사", slug: "features/lyrics" },
                         { label: "스플릿 뷰", slug: "features/split-view" },
                     ],
                 },
