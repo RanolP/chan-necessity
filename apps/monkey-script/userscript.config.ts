@@ -25,7 +25,7 @@ export const meta: UserscriptMeta = {
     namespace: "https://github.com/RanolP/chan-necessity",
     version: pkg.version,
     description:
-        "치지직 그리드 요구 우회 + 통나무 파워 자동 수집 + 라이브 북마크 → 다시보기 연동 + 파이어폭스 클립 편집기 + 좌우 밸런스 + 실시간 자막(Qwen3-ASR, 스트리밍·VAD) + 스플릿 뷰(최대 3채널, 칸별 좌우 패닝)",
+        "치지직 그리드 요구 우회 + 통나무 파워 자동 수집 + 라이브 북마크 → 다시보기 연동 + 파이어폭스 클립 편집기 + 좌우 밸런스 + 실시간 자막(Qwen3-ASR, 스트리밍·VAD) + 곡 자동 인식·노래방 가사(LRCLIB) + 스플릿 뷰(최대 3채널, 칸별 좌우 패닝)",
     match: ["https://chzzk.naver.com/*"],
     runAt: "document-start",
     injectInto: "page",

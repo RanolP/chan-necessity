@@ -12,6 +12,8 @@ import "./sound-panning/index.ts";
 import "./captions/index.ts";
 import "./live-caught/index.ts";
 import "./live-caught/menu.ts";
+import "./lyrics/index.ts";
+import "./lyrics/menu.ts";
 import "./split-view/index.ts";
 import "./split-view/ambient-light.ts";
 import "./settings/index.ts";

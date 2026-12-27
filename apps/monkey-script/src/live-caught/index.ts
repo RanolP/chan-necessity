@@ -25,6 +25,7 @@ import { toLogLevel } from "../shared/logtape.ts";
 import { cbSplit } from "../shared/split-context.ts";
 import { loadAssets, WASM_BASE, type Assets } from "./assets.ts";
 import { createTap, type Tap } from "./live.ts";
+import { dispatchNowPlaying, posOf, songOf } from "./now-playing.ts";
 import type { FromWorker, LoadMessage, Segment, ToWorker } from "./protocol.ts";
 import { isEnabled, SETTING_EVENT } from "./setting.ts";
 import { createUi, segmentLabel } from "./ui.ts";
@@ -139,10 +140,18 @@ function routeOf(): Route | null {
         }
         // The timeline's tail is a few seconds of not_singing until more audio
         // settles it, so a song that ended within 10 s still counts as current.
-        if (s.route.kind === "live") ui.label(segmentLabel(s.segments.findLast((seg) => seg.label !== "not_singing" && seg.end_s >= s.processed - 10), s.captured));
+        if (s.route.kind === "live") {
+            const seg = s.segments.findLast((seg) => seg.label !== "not_singing" && seg.end_s >= s.processed - 10);
+            ui.label(segmentLabel(seg, s.captured));
+            // The lyrics overlay (src/lyrics/) follows this; `pos` is where in
+            // the reference recording the capture second `at` is.
+            dispatchNowPlaying({ route: "live", song: songOf(seg), pos: posOf(seg, s.captured), at: s.captured });
+        }
         if (s.route.kind === "vod") {
             const t = video()?.currentTime ?? 0;
-            ui.label(segmentLabel(previewAt(s, t) ?? s.segments.find((seg) => seg.start_s <= t && t < seg.end_s), t));
+            const seg = previewAt(s, t) ?? s.segments.find((seg) => seg.start_s <= t && t < seg.end_s);
+            ui.label(segmentLabel(seg, t));
+            dispatchNowPlaying({ route: "vod", song: songOf(seg), pos: posOf(seg, t), at: t });
             const d = s.duration || video()?.duration || 0;
             ui.marks(s.segments, Number.isFinite(d) ? d : 0, seekTo);
         }
@@ -602,6 +611,7 @@ function routeOf(): Route | null {
         s.tap?.stop();
         for (const d of s.detach) d();
         ui.clear();
+        dispatchNowPlaying({ route: s.route.kind, song: null, pos: 0, at: 0 });
         logger.info("stopped {key}", { key: s.key });
     }
 

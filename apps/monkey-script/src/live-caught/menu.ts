@@ -1,15 +1,14 @@
-import { cbSplit } from "../shared/split-context.ts";
 import { isEnabled, setEnabled, SETTING_EVENT } from "./setting.ts";
 
 // ---- 곡 자동 인식: 플레이어 설정 메뉴의 스위치 행 ------------------------
 // A row in the player's own settings menu, built from the markup of its
 // native switch rows (Vivid screen, 라디오 모드), so it takes the player's
 // styling and fullscreen rules. The player rebuilds its menu, so a mutation
-// observer puts the row back. Split columns never run song detection, so
-// they get no row.
+// observer puts the row back. A live page's player lives in a split column
+// frame, so the row goes wherever the player's settings menu is; the host
+// shell has no player, and nothing is added there.
 (() => {
     "use strict";
-    if (cbSplit.frame || window.top !== window) return;
 
     const ROW = "cb-lc-intro";
     const LABEL = "곡 자동 인식 (실험, 약 18MB 다운로드)";
@@ -47,7 +46,17 @@ import { isEnabled, setEnabled, SETTING_EVENT } from "./setting.ts";
         const anchor = menu.querySelector(":scope > .setting-radio-mode") ?? menu.querySelector(":scope > .pzp-setting-intro-filter");
         anchor ? anchor.after(row) : menu.append(row);
     };
+    // Chat and the player mutate the page constantly; the menu is put back on
+    // a coalesced tick rather than once per mutation.
+    let scheduled = 0;
+    const schedule = () => {
+        if (scheduled) return;
+        scheduled = window.setTimeout(() => {
+            scheduled = 0;
+            update();
+        }, 250);
+    };
     window.addEventListener(SETTING_EVENT, () => document.querySelectorAll(`.${ROW}`).forEach(sync));
     update();
-    new MutationObserver(update).observe(document, { childList: true, subtree: true });
+    new MutationObserver(schedule).observe(document, { childList: true, subtree: true });
 })();
