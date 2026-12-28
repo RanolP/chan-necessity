@@ -17,13 +17,21 @@ import { parseLrc, type LyricLine } from "./lrc.ts";
 const logger = getLogger(["lyrics", "source"]);
 
 const API = "https://lrclib.net/api";
-const CACHE = "chan-necessity-lyrics-v2";
+const CACHE = "chan-necessity-lyrics-v3";
 const HIT_TTL_MS = 30 * 86_400_000;
 const MISS_TTL_MS = 3 * 86_400_000;
 const TIMEOUT_MS = 8000;
 /** Below this score the best result is a different song; the weights are title 6, artist 3. */
 const NEED_ARTIST = 5.4;
 const NEED_TITLE_ONLY = 4.2;
+/** Lines two entries must share before one can vouch for the other's timing. */
+const PEER_MIN_LINES = 8;
+/** A shared line this far (s) off the two entries' common shift is timed differently. */
+const PEER_TOL_S = 1;
+/** Score taken from an entry none of whose lines are timed like its peers'; above the length and onset bonuses' usual gaps. */
+const PEER_WEIGHT = 4;
+/** An entry agreeing with its peers less than this keeps the search widening. */
+const PEER_OK = 0.9;
 
 export interface LyricQuery {
     /** Every name of the song, original first; each is tried until an entry matches. */
@@ -144,28 +152,91 @@ function firstTextTime(raw: string): number | undefined {
     return undefined;
 }
 
-function pick(list: readonly LrclibEntry[], q: LyricQuery): LrclibEntry | null {
+interface TimedText {
+    t: number;
+    key: string;
+}
+
+/** Time differences (a - b) of the lines two lyrics share, matched in order (longest common subsequence). */
+function sharedLineShifts(a: readonly TimedText[], b: readonly TimedText[]): number[] {
+    const w = b.length + 1;
+    const len = new Uint16Array((a.length + 1) * w);
+    for (let i = a.length - 1; i >= 0; i--)
+        for (let j = b.length - 1; j >= 0; j--)
+            len[i * w + j] = a[i].key === b[j].key ? len[(i + 1) * w + j + 1] + 1 : Math.max(len[(i + 1) * w + j], len[i * w + j + 1]);
+    const out: number[] = [];
+    for (let i = 0, j = 0; i < a.length && j < b.length; ) {
+        if (a[i].key === b[j].key) out.push(a[i++].t - b[j++].t);
+        else if (len[(i + 1) * w + j] >= len[i * w + j + 1]) i++;
+        else j++;
+    }
+    return out;
+}
+
+const medianOf = (xs: readonly number[]) => [...xs].sort((x, y) => x - y)[xs.length >> 1];
+
+/**
+ * How far each entry's line times agree with the other uploads of the song,
+ * 0..1. Versions differ by one constant shift (the intro), so an entry whose
+ * lines wander against that shift is mistimed partway through. Copies of one
+ * upload count once; an entry with nothing to compare to is absent.
+ */
+function timingAgreement(list: readonly LrclibEntry[]): Map<LrclibEntry, number> {
+    const distinct = new Map<string, { lines: TimedText[]; entries: LrclibEntry[] }>();
+    for (const e of list) {
+        const lines = parseLrc(e.syncedLyrics ?? "")
+            .map((l) => ({ t: l.t, key: clean(l.text).replace(/ /g, "") }))
+            .filter((l) => l.key);
+        const id = lines.map((l) => l.t.toFixed(1)).join();
+        const same = distinct.get(id);
+        if (same) same.entries.push(e);
+        else distinct.set(id, { lines, entries: [e] });
+    }
+    const out = new Map<LrclibEntry, number>();
+    const groups = [...distinct.values()];
+    for (const g of groups) {
+        const agree: number[] = [];
+        for (const other of groups) {
+            if (other === g) continue;
+            const shifts = sharedLineShifts(g.lines, other.lines);
+            if (shifts.length < PEER_MIN_LINES) continue;
+            const mid = medianOf(shifts);
+            agree.push(shifts.filter((s) => Math.abs(s - mid) <= PEER_TOL_S).length / shifts.length);
+        }
+        if (agree.length) for (const e of g.entries) out.set(e, medianOf(agree));
+    }
+    return out;
+}
+
+function pick(list: readonly LrclibEntry[], q: LyricQuery): { entry: LrclibEntry; agreement: number } | null {
     const wantTitles = q.titles.filter((t) => t.trim());
     const wantArtist = q.artist ?? "";
-    let best: LrclibEntry | null = null;
-    let bestScore = 0;
+    const need = wantArtist.trim() ? NEED_ARTIST : NEED_TITLE_ONLY;
+    const named: { e: LrclibEntry; score: number }[] = [];
     for (const e of list) {
         if (e.instrumental || !e.syncedLyrics) continue;
         let title = 0;
         for (const t of wantTitles) title = Math.max(title, bestSimilarity(e.trackName ?? "", t));
-        const score = title * 6 + (wantArtist.trim() ? bestSimilarity(e.artistName ?? "", wantArtist) * 3 : 0);
+        named.push({ e, score: title * 6 + (wantArtist.trim() ? bestSimilarity(e.artistName ?? "", wantArtist) * 3 : 0) });
+    }
+    // Only entries named like the song can say how it is timed.
+    const agreement = timingAgreement(named.filter((n) => n.score >= need).map((n) => n.e));
+    let best: LrclibEntry | null = null;
+    let bestScore = 0;
+    for (const { e, score } of named) {
         // A version closer in length to the reference arrangement breaks ties
         // between entries of the same song (album track vs MV vs live).
         const dur = q.refDur && e.duration ? 1.5 * Math.max(0, 1 - Math.abs(e.duration - q.refDur) / 30) : 0;
         // The first lyric should land where the singing starts in the arrangement.
         const first = firstTextTime(e.syncedLyrics ?? "");
         const vocal = q.vocalPos !== undefined && first !== undefined ? 2 * Math.max(0, 1 - Math.abs(first - q.vocalPos) / 8) : 0;
-        if (score + dur + vocal > bestScore) {
-            bestScore = score + dur + vocal;
+        const total = score + dur + vocal - PEER_WEIGHT * (1 - (agreement.get(e) ?? 1));
+        if (total > bestScore) {
+            bestScore = total;
             best = e;
         }
     }
-    return bestScore >= (wantArtist.trim() ? NEED_ARTIST : NEED_TITLE_ONLY) ? best : null;
+    return best && bestScore >= need ? { entry: best, agreement: agreement.get(best) ?? 1 } : null;
 }
 
 // ---- LRCLIB ---------------------------------------------------------------
@@ -218,8 +289,10 @@ async function search(q: LyricQuery, signal: AbortSignal): Promise<Lyrics | null
         }
     };
     // A result is the right recording once its length is within a couple of
-    // seconds of the arrangement's; stop widening the search when it is.
-    const closeEnough = (e: LrclibEntry | null) => !!e && !!q.refDur && !!e.duration && Math.abs(e.duration - q.refDur) <= 2.5;
+    // seconds of the arrangement's; stop widening the search when it is, unless
+    // the other uploads say its lines are mistimed.
+    const closeEnough = (p: ReturnType<typeof pick>) =>
+        !!p && p.agreement >= PEER_OK && !!q.refDur && !!p.entry.duration && Math.abs(p.entry.duration - q.refDur) <= 2.5;
     for (const title of titles) {
         const tries: string[] = [];
         if (artist) tries.push(`search?${new URLSearchParams({ track_name: title, artist_name: artist })}`);
@@ -236,7 +309,7 @@ async function search(q: LyricQuery, signal: AbortSignal): Promise<Lyrics | null
         }
         if (closeEnough(pick(list, q))) break;
     }
-    const best = pick(list, q);
+    const best = pick(list, q)?.entry;
     if (!best?.syncedLyrics) return null;
     const lines = parseLrc(best.syncedLyrics);
     if (!lines.length) return null;
