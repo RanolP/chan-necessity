@@ -1,6 +1,7 @@
 // Run: node src/lyrics/source.check.ts
 // Catches the lyric choice taking an upload whose line times drift partway
-// through only because its length matches the arrangement best.
+// through only because its length matches the arrangement best, and single
+// late lines of the chosen upload being shown as they are.
 import { lookupLyrics } from "./source.ts";
 
 const stamp = (t: number) => `[${String(Math.floor(t / 60)).padStart(2, "0")}:${(t % 60).toFixed(2).padStart(5, "0")}]`;
@@ -21,4 +22,22 @@ const eq = (got: string, want: string, why: string) => {
 eq(await firstAndLast([entry(1, 242, lrc(0, 3)), entry(2, 240, lrc(-0.5)), entry(3, 236, lrc(0.4))], "Song"), "19.5..209.5", "an upload that drifts against its peers loses to one that does not");
 eq(await firstAndLast([entry(1, 242, lrc(12)), entry(2, 225, lrc(0)), entry(3, 226, lrc(0.5))], "Song B"), "32..222", "a longer intro is one constant shift, not a drift");
 eq(await firstAndLast([entry(1, 242, lrc(0, 3))], "Song C"), "20..213", "a lone upload is still used");
+
+/** Every line time of the lyric chosen for `entries`. */
+async function times(entries: unknown[], title: string): Promise<number[]> {
+    globalThis.fetch = async () => new Response(JSON.stringify(entries));
+    const found = await lookupLyrics({ titles: [title], artist: "Artist", refDur: 242 }, new AbortController().signal);
+    return found?.lines.map((l) => l.t) ?? [];
+}
+const late = (raw: string, line: string, by: number) =>
+    raw.replace(new RegExp(`\\[(\\d+):([\\d.]+)\\](?=${line}$)`, "m"), (_, m, s) => stamp(Number(m) * 60 + Number(s) + by));
+const albums = [entry(2, 225, lrc(0)), entry(3, 226, lrc(0.4)), entry(4, 227, lrc(-0.4))];
+const oneLate = await times([entry(1, 242, late(lrc(12), "line number f", 2.3)), ...albums], "Song D");
+eq(`${oneLate[4]} ${oneLate[5]} ${oneLate[6]}`, "72 82 92", "a single late line moves to where the other uploads put it");
+const fewPeers = await times([entry(1, 242, late(lrc(12), "line number f", 2.3)), ...albums.slice(0, 2)], "Song E");
+eq(`${fewPeers[5]}`, "84.3", "two other uploads are too few to overrule a line");
+/** A version whose interlude is 15 s longer from the 17th line on. */
+const interlude = Array.from({ length: 20 }, (_, i) => `${stamp(32 + i * 10 + (i >= 16 ? 15 : 0))}line number ${String.fromCharCode(97 + i)}`).join("\n");
+const longer = await times([entry(1, 242, interlude), ...albums.map((e) => ({ ...e, duration: 205 }))], "Song F");
+eq(`${longer[15]} ${longer[16]} ${longer[19]}`, "182 207 237", "a longer interlude is kept");
 console.log("source.check ok");

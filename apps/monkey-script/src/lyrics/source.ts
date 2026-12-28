@@ -17,7 +17,7 @@ import { parseLrc, type LyricLine } from "./lrc.ts";
 const logger = getLogger(["lyrics", "source"]);
 
 const API = "https://lrclib.net/api";
-const CACHE = "chan-necessity-lyrics-v3";
+const CACHE = "chan-necessity-lyrics-v4";
 const HIT_TTL_MS = 30 * 86_400_000;
 const MISS_TTL_MS = 3 * 86_400_000;
 const TIMEOUT_MS = 8000;
@@ -32,6 +32,10 @@ const PEER_TOL_S = 1;
 const PEER_WEIGHT = 4;
 /** An entry agreeing with its peers less than this keeps the search widening. */
 const PEER_OK = 0.9;
+/** A line is retimed only when at least this many other uploads time it. */
+const RETIME_MIN_PEERS = 3;
+/** Most shared lines on each side that say how far apart two uploads are around a line. */
+const RETIME_WINDOW = 6;
 
 export interface LyricQuery {
     /** Every name of the song, original first; each is tried until an entry matches. */
@@ -157,16 +161,16 @@ interface TimedText {
     key: string;
 }
 
-/** Time differences (a - b) of the lines two lyrics share, matched in order (longest common subsequence). */
-function sharedLineShifts(a: readonly TimedText[], b: readonly TimedText[]): number[] {
+/** Index pairs of the lines two lyrics share, matched in order (longest common subsequence). */
+function sharedLines(a: readonly TimedText[], b: readonly TimedText[]): [number, number][] {
     const w = b.length + 1;
     const len = new Uint16Array((a.length + 1) * w);
     for (let i = a.length - 1; i >= 0; i--)
         for (let j = b.length - 1; j >= 0; j--)
             len[i * w + j] = a[i].key === b[j].key ? len[(i + 1) * w + j + 1] + 1 : Math.max(len[(i + 1) * w + j], len[i * w + j + 1]);
-    const out: number[] = [];
+    const out: [number, number][] = [];
     for (let i = 0, j = 0; i < a.length && j < b.length; ) {
-        if (a[i].key === b[j].key) out.push(a[i++].t - b[j++].t);
+        if (a[i].key === b[j].key) out.push([i++, j++]);
         else if (len[(i + 1) * w + j] >= len[i * w + j + 1]) i++;
         else j++;
     }
@@ -175,14 +179,14 @@ function sharedLineShifts(a: readonly TimedText[], b: readonly TimedText[]): num
 
 const medianOf = (xs: readonly number[]) => [...xs].sort((x, y) => x - y)[xs.length >> 1];
 
-/**
- * How far each entry's line times agree with the other uploads of the song,
- * 0..1. Versions differ by one constant shift (the intro), so an entry whose
- * lines wander against that shift is mistimed partway through. Copies of one
- * upload count once; an entry with nothing to compare to is absent.
- */
-function timingAgreement(list: readonly LrclibEntry[]): Map<LrclibEntry, number> {
-    const distinct = new Map<string, { lines: TimedText[]; entries: LrclibEntry[] }>();
+interface Upload {
+    lines: TimedText[];
+    entries: LrclibEntry[];
+}
+
+/** The entries grouped by line times: copies of one upload are one voice. */
+function distinctUploads(list: readonly LrclibEntry[]): Upload[] {
+    const distinct = new Map<string, Upload>();
     for (const e of list) {
         const lines = parseLrc(e.syncedLyrics ?? "")
             .map((l) => ({ t: l.t, key: clean(l.text).replace(/ /g, "") }))
@@ -192,13 +196,23 @@ function timingAgreement(list: readonly LrclibEntry[]): Map<LrclibEntry, number>
         if (same) same.entries.push(e);
         else distinct.set(id, { lines, entries: [e] });
     }
+    return [...distinct.values()];
+}
+
+/**
+ * How far each entry's line times agree with the other uploads of the song,
+ * 0..1. Versions differ by one constant shift (the intro), so an entry whose
+ * lines wander against that shift is mistimed partway through. Copies of one
+ * upload count once; an entry with nothing to compare to is absent.
+ */
+function timingAgreement(list: readonly LrclibEntry[]): Map<LrclibEntry, number> {
     const out = new Map<LrclibEntry, number>();
-    const groups = [...distinct.values()];
+    const groups = distinctUploads(list);
     for (const g of groups) {
         const agree: number[] = [];
         for (const other of groups) {
             if (other === g) continue;
-            const shifts = sharedLineShifts(g.lines, other.lines);
+            const shifts = sharedLines(g.lines, other.lines).map(([i, j]) => g.lines[i].t - other.lines[j].t);
             if (shifts.length < PEER_MIN_LINES) continue;
             const mid = medianOf(shifts);
             agree.push(shifts.filter((s) => Math.abs(s - mid) <= PEER_TOL_S).length / shifts.length);
@@ -208,7 +222,59 @@ function timingAgreement(list: readonly LrclibEntry[]): Map<LrclibEntry, number>
     return out;
 }
 
-function pick(list: readonly LrclibEntry[], q: LyricQuery): { entry: LrclibEntry; agreement: number } | null {
+/** For each line, how many lines in a row around it carry the same words. */
+function runLengths(lines: readonly TimedText[]): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < lines.length; ) {
+        let end = i + 1;
+        while (end < lines.length && lines[end].key === lines[i].key) end++;
+        const n = end - i;
+        while (i < end) out[i++] = n;
+    }
+    return out;
+}
+
+/**
+ * The entry's lines, each moved to where most uploads of the song put it. The
+ * upload cut to the arrangement's length can be the only one of its kind and
+ * still have single lines stamped a second or two late. Every other upload
+ * votes for a line's time after its own shift around that line is taken out,
+ * so a different intro or interlude length does not count as a disagreement.
+ */
+function retimed(entry: LrclibEntry, peers: readonly LrclibEntry[]): LyricLine[] {
+    const lines = parseLrc(entry.syncedLyrics ?? "");
+    const uploads = distinctUploads(peers);
+    const own = uploads.find((u) => u.entries.includes(entry));
+    if (!own) return lines;
+    const votes = own.lines.map((l) => [l.t]);
+    const ownRuns = runLengths(own.lines);
+    for (const other of uploads) {
+        if (other === own) continue;
+        const shared = sharedLines(own.lines, other.lines);
+        if (shared.length < PEER_MIN_LINES) continue;
+        const otherRuns = runLengths(other.lines);
+        const shifts = shared.map(([i, j]) => own.lines[i].t - other.lines[j].t);
+        shared.forEach(([i, j], n) => {
+            // A repeated line missing from one upload leaves no telling which repeat is which.
+            if (ownRuns[i] !== otherRuns[j]) return;
+            // The same number of lines on both sides keeps a line next to a longer interlude on its own side of it.
+            const reach = Math.min(RETIME_WINDOW, n, shifts.length - 1 - n);
+            const around = medianOf(shifts.slice(n - reach, n + reach + 1));
+            votes[i].push(other.lines[j].t + around);
+        });
+    }
+    let i = 0;
+    let last = 0;
+    return lines.map((line) => {
+        // `own.lines` is `lines` without the gaps and symbol-only rows.
+        const vote = clean(line.text) ? votes[i++] : undefined;
+        const t = vote && vote.length > RETIME_MIN_PEERS ? Math.round(medianOf(vote) * 100) / 100 : line.t;
+        last = Math.max(last, t);
+        return { t: last, text: line.text };
+    });
+}
+
+function pick(list: readonly LrclibEntry[], q: LyricQuery): { entry: LrclibEntry; agreement: number; peers: LrclibEntry[] } | null {
     const wantTitles = q.titles.filter((t) => t.trim());
     const wantArtist = q.artist ?? "";
     const need = wantArtist.trim() ? NEED_ARTIST : NEED_TITLE_ONLY;
@@ -220,7 +286,8 @@ function pick(list: readonly LrclibEntry[], q: LyricQuery): { entry: LrclibEntry
         named.push({ e, score: title * 6 + (wantArtist.trim() ? bestSimilarity(e.artistName ?? "", wantArtist) * 3 : 0) });
     }
     // Only entries named like the song can say how it is timed.
-    const agreement = timingAgreement(named.filter((n) => n.score >= need).map((n) => n.e));
+    const peers = named.filter((n) => n.score >= need).map((n) => n.e);
+    const agreement = timingAgreement(peers);
     let best: LrclibEntry | null = null;
     let bestScore = 0;
     for (const { e, score } of named) {
@@ -236,7 +303,7 @@ function pick(list: readonly LrclibEntry[], q: LyricQuery): { entry: LrclibEntry
             best = e;
         }
     }
-    return best && bestScore >= need ? { entry: best, agreement: agreement.get(best) ?? 1 } : null;
+    return best && bestScore >= need ? { entry: best, agreement: agreement.get(best) ?? 1, peers } : null;
 }
 
 // ---- LRCLIB ---------------------------------------------------------------
@@ -309,9 +376,10 @@ async function search(q: LyricQuery, signal: AbortSignal): Promise<Lyrics | null
         }
         if (closeEnough(pick(list, q))) break;
     }
-    const best = pick(list, q)?.entry;
-    if (!best?.syncedLyrics) return null;
-    const lines = parseLrc(best.syncedLyrics);
+    const picked = pick(list, q);
+    if (!picked) return null;
+    const best = picked.entry;
+    const lines = retimed(best, picked.peers);
     if (!lines.length) return null;
     return { lines, title: best.trackName ?? titles[0], artist: best.artistName ?? artist, source: "lrclib" };
 }
