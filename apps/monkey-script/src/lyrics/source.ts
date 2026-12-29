@@ -1,26 +1,28 @@
-// Lyrics for a detected song, from LRCLIB (lrclib.net): a free, keyless
-// lyric database with `[mm:ss.xx]` timings, the same source Lyrs uses.
-// A song's lyric is looked up once and kept in Cache Storage, so a VOD whose
-// timeline is replayed costs one request per song.
+// Lyrics for a detected song: asks the lyric providers for candidates, picks
+// the one timed like the detected recording, and keeps it. A song's lyric is
+// looked up once and kept in Cache Storage, so a VOD whose timeline is
+// replayed costs one lookup per song.
 //
 // The detector names the song by its catalog title (Korean first when the
-// catalog has one) and its vocal artists. LRCLIB files a song under its own
-// title and language, so every title variant is tried, widening from
-// title+artist to one query to the title alone; results are scored by title
-// and artist similarity so a cover by another artist does not win. The entry
-// whose duration is closest to the reference arrangement's is the recording
-// the detector's position is timed on (an MV's intro is longer than the
-// album track's), so the length breaks ties between entries of one song.
+// catalog has one) and its vocal artists. A provider files a song under its
+// own title and language, so every title variant is tried; results are scored
+// by title and artist similarity so a cover by another artist does not win.
+// The candidate whose duration is closest to the reference arrangement's is
+// the recording the detector's position is timed on (an MV's intro is longer
+// than the album track's), so the length breaks ties between candidates of
+// one song. Candidates of all providers are compared together.
 import { getLogger } from "../shared/logtape.ts";
-import { parseLrc, type LyricLine } from "./lrc.ts";
+import type { LyricLine } from "./lrc.ts";
+import { lrclib } from "./lrclib.ts";
+import type { LyricCandidate, LyricProvider } from "./provider.ts";
 
 const logger = getLogger(["lyrics", "source"]);
 
-const API = "https://lrclib.net/api";
+/** Asked in this order; a later one only when no candidate so far fits. */
+const PROVIDERS: readonly LyricProvider[] = [lrclib];
 const CACHE = "chan-necessity-lyrics-v4";
 const HIT_TTL_MS = 30 * 86_400_000;
 const MISS_TTL_MS = 3 * 86_400_000;
-const TIMEOUT_MS = 8000;
 /** Below this score the best result is a different song; the weights are title 6, artist 3. */
 const NEED_ARTIST = 5.4;
 const NEED_TITLE_ONLY = 4.2;
@@ -44,7 +46,7 @@ export interface LyricQuery {
     artist?: string;
     /**
      * Length of the reference arrangement the detector's position is measured
-     * on, seconds. LRCLIB has one entry per recording (album track, MV, ...),
+     * on, seconds. A song has one entry per recording (album track, MV, ...),
      * and a version's intro shifts every line time, so the entry whose
      * duration is closest to the arrangement's is the one timed like it.
      */
@@ -61,19 +63,13 @@ export interface Lyrics {
     lines: LyricLine[];
     title: string;
     artist: string;
-    /** Where it came from, for the log. */
+    /** Id of the provider it came from, for the log. */
     source: string;
 }
 
-interface LrclibEntry {
-    id?: number;
-    trackName?: string;
-    artistName?: string;
-    albumName?: string;
-    duration?: number;
-    instrumental?: boolean;
-    plainLyrics?: string | null;
-    syncedLyrics?: string | null;
+/** A candidate and the provider that gave it. */
+interface Entry extends LyricCandidate {
+    source: string;
 }
 
 interface CacheEntry {
@@ -98,7 +94,7 @@ function clean(s: string): string {
 
 /**
  * The names to compare: the whole name, it without its bracketed parts, and
- * each bracketed part on its own. LRCLIB often files a song under one title
+ * each bracketed part on its own. Providers often file a song under one title
  * with the other in brackets ("Through the Night (밤편지)"), and the
  * detector's title may be either one.
  */
@@ -150,11 +146,8 @@ function bestSimilarity(a: string, b: string): number {
     return best;
 }
 
-/** Time of the first non-empty timed line of an LRC, seconds. */
-function firstTextTime(raw: string): number | undefined {
-    for (const line of parseLrc(raw)) if (line.text) return line.t;
-    return undefined;
-}
+/** Time of the first line with text, seconds. */
+const firstTextTime = (lines: readonly LyricLine[]) => lines.find((l) => l.text)?.t;
 
 interface TimedText {
     t: number;
@@ -181,14 +174,14 @@ const medianOf = (xs: readonly number[]) => [...xs].sort((x, y) => x - y)[xs.len
 
 interface Upload {
     lines: TimedText[];
-    entries: LrclibEntry[];
+    entries: Entry[];
 }
 
 /** The entries grouped by line times: copies of one upload are one voice. */
-function distinctUploads(list: readonly LrclibEntry[]): Upload[] {
+function distinctUploads(list: readonly Entry[]): Upload[] {
     const distinct = new Map<string, Upload>();
     for (const e of list) {
-        const lines = parseLrc(e.syncedLyrics ?? "")
+        const lines = e.lines
             .map((l) => ({ t: l.t, key: clean(l.text).replace(/ /g, "") }))
             .filter((l) => l.key);
         const id = lines.map((l) => l.t.toFixed(1)).join();
@@ -205,8 +198,8 @@ function distinctUploads(list: readonly LrclibEntry[]): Upload[] {
  * lines wander against that shift is mistimed partway through. Copies of one
  * upload count once; an entry with nothing to compare to is absent.
  */
-function timingAgreement(list: readonly LrclibEntry[]): Map<LrclibEntry, number> {
-    const out = new Map<LrclibEntry, number>();
+function timingAgreement(list: readonly Entry[]): Map<Entry, number> {
+    const out = new Map<Entry, number>();
     const groups = distinctUploads(list);
     for (const g of groups) {
         const agree: number[] = [];
@@ -241,8 +234,8 @@ function runLengths(lines: readonly TimedText[]): number[] {
  * votes for a line's time after its own shift around that line is taken out,
  * so a different intro or interlude length does not count as a disagreement.
  */
-function retimed(entry: LrclibEntry, peers: readonly LrclibEntry[]): LyricLine[] {
-    const lines = parseLrc(entry.syncedLyrics ?? "");
+function retimed(entry: Entry, peers: readonly Entry[]): LyricLine[] {
+    const lines = entry.lines;
     const uploads = distinctUploads(peers);
     const own = uploads.find((u) => u.entries.includes(entry));
     if (!own) return lines;
@@ -274,28 +267,27 @@ function retimed(entry: LrclibEntry, peers: readonly LrclibEntry[]): LyricLine[]
     });
 }
 
-function pick(list: readonly LrclibEntry[], q: LyricQuery): { entry: LrclibEntry; agreement: number; peers: LrclibEntry[] } | null {
+function pick(list: readonly Entry[], q: LyricQuery): { entry: Entry; agreement: number; peers: Entry[] } | null {
     const wantTitles = q.titles.filter((t) => t.trim());
     const wantArtist = q.artist ?? "";
     const need = wantArtist.trim() ? NEED_ARTIST : NEED_TITLE_ONLY;
-    const named: { e: LrclibEntry; score: number }[] = [];
+    const named: { e: Entry; score: number }[] = [];
     for (const e of list) {
-        if (e.instrumental || !e.syncedLyrics) continue;
         let title = 0;
-        for (const t of wantTitles) title = Math.max(title, bestSimilarity(e.trackName ?? "", t));
-        named.push({ e, score: title * 6 + (wantArtist.trim() ? bestSimilarity(e.artistName ?? "", wantArtist) * 3 : 0) });
+        for (const t of wantTitles) title = Math.max(title, bestSimilarity(e.title, t));
+        named.push({ e, score: title * 6 + (wantArtist.trim() ? bestSimilarity(e.artist, wantArtist) * 3 : 0) });
     }
     // Only entries named like the song can say how it is timed.
     const peers = named.filter((n) => n.score >= need).map((n) => n.e);
     const agreement = timingAgreement(peers);
-    let best: LrclibEntry | null = null;
+    let best: Entry | null = null;
     let bestScore = 0;
     for (const { e, score } of named) {
         // A version closer in length to the reference arrangement breaks ties
         // between entries of the same song (album track vs MV vs live).
         const dur = q.refDur && e.duration ? 1.5 * Math.max(0, 1 - Math.abs(e.duration - q.refDur) / 30) : 0;
         // The first lyric should land where the singing starts in the arrangement.
-        const first = firstTextTime(e.syncedLyrics ?? "");
+        const first = firstTextTime(e.lines);
         const vocal = q.vocalPos !== undefined && first !== undefined ? 2 * Math.max(0, 1 - Math.abs(first - q.vocalPos) / 8) : 0;
         const total = score + dur + vocal - PEER_WEIGHT * (1 - (agreement.get(e) ?? 1));
         if (total > bestScore) {
@@ -306,82 +298,41 @@ function pick(list: readonly LrclibEntry[], q: LyricQuery): { entry: LrclibEntry
     return best && bestScore >= need ? { entry: best, agreement: agreement.get(best) ?? 1, peers } : null;
 }
 
-// ---- LRCLIB ---------------------------------------------------------------
+// ---- search ---------------------------------------------------------------
 
-function entryOf(x: unknown): LrclibEntry | null {
-    if (!x || typeof x !== "object") return null;
-    const o = x as Record<string, unknown>;
-    if (typeof o.trackName !== "string") return null;
-    return {
-        id: typeof o.id === "number" ? o.id : undefined,
-        trackName: o.trackName,
-        artistName: typeof o.artistName === "string" ? o.artistName : "",
-        albumName: typeof o.albumName === "string" ? o.albumName : undefined,
-        duration: typeof o.duration === "number" ? o.duration : undefined,
-        instrumental: o.instrumental === true,
-        plainLyrics: typeof o.plainLyrics === "string" ? o.plainLyrics : null,
-        syncedLyrics: typeof o.syncedLyrics === "string" ? o.syncedLyrics : null,
-    };
-}
-
-async function getJson(url: string, signal: AbortSignal): Promise<unknown> {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
-    const onAbort = () => ctrl.abort();
-    signal.addEventListener("abort", onAbort, { once: true });
-    try {
-        const res = await fetch(url, { signal: ctrl.signal, headers: { Accept: "application/json" } });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return await res.json();
-    } finally {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-    }
-}
-
-async function search(q: LyricQuery, signal: AbortSignal): Promise<Lyrics | null> {
-    const titles = q.titles.map((t) => t.trim()).filter(Boolean);
+/** `failed`: a provider could not answer, so finding nothing does not mean there is no lyric. */
+async function search(q: LyricQuery, providers: readonly LyricProvider[], signal: AbortSignal): Promise<{ found: Lyrics | null; failed: boolean }> {
     const artist = q.artist?.trim() ?? "";
-    if (!titles.length) return null;
-    const list: LrclibEntry[] = [];
-    const seen = new Set<string>();
-    const add = (raw: unknown) => {
-        for (const x of Array.isArray(raw) ? raw : [raw]) {
-            const e = entryOf(x);
-            if (!e) continue;
-            const id = String(e.id ?? `${e.trackName}|${e.artistName}`);
-            if (seen.has(id)) continue;
-            seen.add(id);
-            list.push(e);
-        }
-    };
+    const list = new Map<string, Entry>();
+    let failed = false;
     // A result is the right recording once its length is within a couple of
     // seconds of the arrangement's; stop widening the search when it is, unless
     // the other uploads say its lines are mistimed.
-    const closeEnough = (p: ReturnType<typeof pick>) =>
-        !!p && p.agreement >= PEER_OK && !!q.refDur && !!p.entry.duration && Math.abs(p.entry.duration - q.refDur) <= 2.5;
-    for (const title of titles) {
-        const tries: string[] = [];
-        if (artist) tries.push(`search?${new URLSearchParams({ track_name: title, artist_name: artist })}`);
-        tries.push(`search?${new URLSearchParams({ q: [title, artist].filter(Boolean).join(" ") })}`);
-        tries.push(`search?${new URLSearchParams({ q: title })}`);
-        for (const path of tries) {
-            try {
-                add(await getJson(`${API}/${path}`, signal));
-            } catch (error) {
-                if (signal.aborted) return null;
-                logger.warn("lrclib search failed {path} {error}", { path, error });
+    const fits = () => {
+        const p = pick([...list.values()], q);
+        return !!p && p.agreement >= PEER_OK && !!q.refDur && !!p.entry.duration && Math.abs(p.entry.duration - q.refDur) <= 2.5;
+    };
+    widen: for (const provider of providers) {
+        for (const title of q.titles) {
+            for (const run of provider.searches(title, artist)) {
+                try {
+                    for (const c of await run(signal)) {
+                        const id = `${provider.id}:${c.id}`;
+                        if (c.lines.length && !list.has(id)) list.set(id, { ...c, source: provider.id });
+                    }
+                } catch (error) {
+                    if (signal.aborted) return { found: null, failed: true };
+                    failed = true;
+                    logger.warn("{provider} search failed {title} {error}", { provider: provider.id, title, error });
+                }
+                if (fits()) break widen;
             }
-            if (closeEnough(pick(list, q))) break;
         }
-        if (closeEnough(pick(list, q))) break;
     }
-    const picked = pick(list, q);
-    if (!picked) return null;
-    const best = picked.entry;
-    const lines = retimed(best, picked.peers);
-    if (!lines.length) return null;
-    return { lines, title: best.trackName ?? titles[0], artist: best.artistName ?? artist, source: "lrclib" };
+    const picked = pick([...list.values()], q);
+    if (!picked) return { found: null, failed };
+    const { title, artist: by, source } = picked.entry;
+    return { found: { lines: retimed(picked.entry, picked.peers), title, artist: by, source }, failed };
 }
 
 // ---- cache ----------------------------------------------------------------
@@ -427,8 +378,8 @@ async function cacheWrite(key: string, data: Lyrics | null) {
     await cache?.put(cacheUrl(key), new Response(JSON.stringify(entry), { headers: { "content-type": "application/json" } })).catch(() => {});
 }
 
-/** The lyric for a detected song, or null when LRCLIB has no synced lyric for it. */
-export async function lookupLyrics(q: LyricQuery, signal: AbortSignal): Promise<Lyrics | null> {
+/** The lyric for a detected song, or null when no provider has a synced lyric for it. */
+export async function lookupLyrics(q: LyricQuery, signal: AbortSignal, providers: readonly LyricProvider[] = PROVIDERS): Promise<Lyrics | null> {
     const titles = q.titles.map((t) => t.trim()).filter(Boolean);
     if (!titles.length) return null;
     const key = `${clean(titles[0])}|${clean(q.artist ?? "")}|${q.refDur ? Math.round(q.refDur) : ""}|${q.vocalPos !== undefined ? Math.round(q.vocalPos / 4) : ""}`;
@@ -437,9 +388,10 @@ export async function lookupLyrics(q: LyricQuery, signal: AbortSignal): Promise<
         logger.debug("lyrics {hit} {key}", { hit: cached ? "cached" : "no lyric", key });
         return cached;
     }
-    const found = await search({ ...q, titles }, signal);
+    const { found, failed } = await search({ ...q, titles }, providers, signal);
     if (signal.aborted) return null;
-    logger.info("lyrics {found} {title} - {artist}", { found: found ? `${found.lines.length} lines` : "not found", title: titles[0], artist: q.artist ?? "" });
-    await cacheWrite(key, found);
+    logger.info("lyrics {found} {title} - {artist}", { found: found ? `${found.lines.length} lines from ${found.source}` : "not found", title: titles[0], artist: q.artist ?? "" });
+    // An outage is not a missing lyric: ask again the next time the song is detected.
+    if (found || !failed) await cacheWrite(key, found);
     return found;
 }

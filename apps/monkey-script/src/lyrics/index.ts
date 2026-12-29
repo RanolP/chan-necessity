@@ -1,7 +1,7 @@
 // Karaoke lyrics for the song detection is playing: the current line fills
 // as it is sung, timed from LRC line times mapped onto the detector's
 // position in the reference recording (live-caught's `songPos_s`), and the
-// lyric itself comes from LRCLIB (source.ts), the same source Lyrs uses.
+// lyric itself comes from the providers source.ts asks (LRCLIB for now).
 //
 // Song detection dispatches NOW_PLAYING_EVENT every second; this module
 // anchors on it and moves the position itself in between, so the fill runs
