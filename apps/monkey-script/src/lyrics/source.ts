@@ -20,7 +20,7 @@ const logger = getLogger(["lyrics", "source"]);
 
 /** Asked in this order; a later one only when no candidate so far fits. */
 const PROVIDERS: readonly LyricProvider[] = [lrclib];
-const CACHE = "chan-necessity-lyrics-v4";
+const CACHE = "chan-necessity-lyrics-v5";
 const HIT_TTL_MS = 30 * 86_400_000;
 const MISS_TTL_MS = 3 * 86_400_000;
 /** Below this score the best result is a different song; the weights are title 6, artist 3. */
@@ -38,6 +38,17 @@ const PEER_OK = 0.9;
 const RETIME_MIN_PEERS = 3;
 /** Most shared lines on each side that say how far apart two uploads are around a line. */
 const RETIME_WINDOW = 6;
+/** Below this share of lines in the song's own script, an upload is a romanization or a translation. */
+const FOREIGN_BELOW = 0.1;
+/** At least this share makes an upload the original; the rest may be English lines. */
+const ORIGINAL_FROM = 0.3;
+/** Two uploads are of one recording when their lengths (s) are this close, ... */
+const SAME_LENGTH_S = 3;
+/** ... and this share of one's lines start with a line of the other, ... */
+const SAME_STARTS = 0.8;
+/** ... give or take this long (s), after a common shift of at most `SAME_SHIFT_S`. Uploads of different songs reach 0.6. */
+const SAME_START_TOL_S = 0.5;
+const SAME_SHIFT_S = 1;
 
 export interface LyricQuery {
     /** Every name of the song, original first; each is tried until an entry matches. */
@@ -267,7 +278,56 @@ function retimed(entry: Entry, peers: readonly Entry[]): LyricLine[] {
     });
 }
 
-function pick(list: readonly Entry[], q: LyricQuery): { entry: Entry; agreement: number; peers: Entry[] } | null {
+const KANA = /[\u3040-\u30ff]/;
+const HANGUL = /[\uac00-\ud7a3]/;
+const CJK = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]/;
+/** A word that reads as Japanese syllables in Latin letters. */
+const ROMAJI = /^(?:(?:[kgsztdnhbpmyrwjfv]|[kgnhbpmrj]y|sh|ch|ts|kk|ss|tt|pp|ssh|tch|cch|tts)?[aiueoāīūēō]|n(?![aiueo]))+$/;
+
+const scriptShare = (lines: readonly LyricLine[], script: RegExp) => {
+    const sung = lines.filter((l) => l.text);
+    return sung.length ? sung.filter((l) => script.test(l.text)).length / sung.length : 0;
+};
+
+function isRomaji(lines: readonly LyricLine[]): boolean {
+    const words = lines.flatMap((l) => l.text.toLowerCase().match(/[a-zāīūēō]+/g) ?? []);
+    return words.filter((w) => ROMAJI.test(w)).length > words.length * 0.7;
+}
+
+/** The script the song is written in when `lines` are only a romanization or translation of it, else null. */
+function missingScript(lines: readonly LyricLine[], q: LyricQuery): RegExp | null {
+    if (scriptShare(lines, CJK) >= FOREIGN_BELOW) return null;
+    // An English song has a Latin title, and a dub of it in another language is not its original.
+    const title = q.titles[0] ?? "";
+    if (KANA.test(title) || isRomaji(lines)) return KANA;
+    if (HANGUL.test(title)) return HANGUL;
+    return CJK.test(title) ? CJK : null;
+}
+
+/** Whether two uploads are timed on one recording, told without comparing words. */
+function sameRecording(a: Entry, b: Entry): boolean {
+    if (a.duration && b.duration && Math.abs(a.duration - b.duration) > SAME_LENGTH_S) return false;
+    const starts = [a, b].map((e) => e.lines.filter((l) => l.text).map((l) => l.t));
+    if (Math.min(starts[0].length, starts[1].length) < PEER_MIN_LINES) return false;
+    const near = (x: number, ys: readonly number[]) => ys.some((y) => Math.abs(x - y) <= SAME_START_TOL_S);
+    for (let shift = -SAME_SHIFT_S; shift <= SAME_SHIFT_S + 1e-6; shift += 0.1) {
+        const moved = starts[0].map((t) => t + shift);
+        // One upload may split a line the other keeps whole, so either side matching is enough.
+        const share = Math.max(moved.filter((t) => near(t, starts[1])).length / moved.length, starts[1].filter((t) => near(t, moved)).length / starts[1].length);
+        if (share >= SAME_STARTS) return true;
+    }
+    return false;
+}
+
+interface Pick {
+    entry: Entry;
+    agreement: number;
+    peers: Entry[];
+    /** False when only a romanization or translation of the song was found so far. */
+    original: boolean;
+}
+
+function pick(list: readonly Entry[], q: LyricQuery): Pick | null {
     const wantTitles = q.titles.filter((t) => t.trim());
     const wantArtist = q.artist ?? "";
     const need = wantArtist.trim() ? NEED_ARTIST : NEED_TITLE_ONLY;
@@ -280,22 +340,23 @@ function pick(list: readonly Entry[], q: LyricQuery): { entry: Entry; agreement:
     // Only entries named like the song can say how it is timed.
     const peers = named.filter((n) => n.score >= need).map((n) => n.e);
     const agreement = timingAgreement(peers);
-    let best: Entry | null = null;
-    let bestScore = 0;
-    for (const { e, score } of named) {
+    const ranked = named.map(({ e, score }) => {
         // A version closer in length to the reference arrangement breaks ties
         // between entries of the same song (album track vs MV vs live).
         const dur = q.refDur && e.duration ? 1.5 * Math.max(0, 1 - Math.abs(e.duration - q.refDur) / 30) : 0;
         // The first lyric should land where the singing starts in the arrangement.
         const first = firstTextTime(e.lines);
         const vocal = q.vocalPos !== undefined && first !== undefined ? 2 * Math.max(0, 1 - Math.abs(first - q.vocalPos) / 8) : 0;
-        const total = score + dur + vocal - PEER_WEIGHT * (1 - (agreement.get(e) ?? 1));
-        if (total > bestScore) {
-            bestScore = total;
-            best = e;
-        }
-    }
-    return best && bestScore >= need ? { entry: best, agreement: agreement.get(best) ?? 1, peers } : null;
+        return { e, total: score + dur + vocal - PEER_WEIGHT * (1 - (agreement.get(e) ?? 1)) };
+    });
+    ranked.sort((a, b) => b.total - a.total);
+    const best = ranked[0];
+    if (!best || best.total < need) return null;
+    const script = missingScript(best.e.lines, q);
+    // The same recording's upload in the song's own script reads better at the same times.
+    const written = script && ranked.find(({ e }) => peers.includes(e) && scriptShare(e.lines, script) >= ORIGINAL_FROM && sameRecording(best.e, e));
+    const entry = written ? written.e : best.e;
+    return { entry, agreement: agreement.get(entry) ?? 1, peers, original: !script || !!written };
 }
 
 // ---- search ---------------------------------------------------------------
@@ -307,10 +368,11 @@ async function search(q: LyricQuery, providers: readonly LyricProvider[], signal
     let failed = false;
     // A result is the right recording once its length is within a couple of
     // seconds of the arrangement's; stop widening the search when it is, unless
-    // the other uploads say its lines are mistimed.
+    // the other uploads say its lines are mistimed or it is not in the song's
+    // own script.
     const fits = () => {
         const p = pick([...list.values()], q);
-        return !!p && p.agreement >= PEER_OK && !!q.refDur && !!p.entry.duration && Math.abs(p.entry.duration - q.refDur) <= 2.5;
+        return !!p && p.original && p.agreement >= PEER_OK && !!q.refDur && !!p.entry.duration && Math.abs(p.entry.duration - q.refDur) <= 2.5;
     };
     widen: for (const provider of providers) {
         for (const title of q.titles) {

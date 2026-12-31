@@ -1,6 +1,6 @@
 // Run: node src/lyrics/lrc.check.ts
-// Catches an LRC read that puts the karaoke fill on the wrong line or lets it
-// crawl through an instrumental.
+// Catches an LRC read that puts the karaoke fill on the wrong line, lets it
+// crawl through an instrumental, or shows a translation or staff credits.
 import { lineIndexAt, lineProgress, lineSpan, nextTextIndex, parseLrc, prevTextIndex, MAX_LINE_S } from "./lrc.ts";
 
 const eq = (got: unknown, want: unknown, why: string) => {
@@ -54,6 +54,23 @@ eq(nextTextIndex(lines, 5), -1, "nothing after the last line");
 
 // Enhanced LRC word timing is dropped from the text, not shown.
 eq(parseLrc("[00:01.00]<00:01.00>가<00:01.50>사"), [{ t: 1, text: "가사" }], "word timing");
+
+/** The texts of a file with one row per item, items sharing a time given as an array. */
+const texts = (rows: (string | string[])[]) =>
+    parseLrc(rows.flatMap((r, i) => [r].flat().map((x) => `[00:${String(i * 3).padStart(2, "0")}.00]${x}`)).join("\n")).map((l) => l.text);
+
+// `original^translation` uploads; the same mark in an emoticon is part of the lyric.
+eq(texts(["하나^one", "둘^two", "la la la"]), ["하나", "둘", "la la la"], "a translation after ^");
+eq(texts(["하나", "둘(^ω^)", "셋", "넷"]), ["하나", "둘(^ω^)", "셋", "넷"], "an emoticon is not a translation");
+
+// A translation at the original's time, on either side of it; two singers at one time.
+eq(texts([["하나", "one"], ["둘", "two"], "셋"]), ["하나", "둘", "셋"], "a translation under each line");
+eq(texts([["(one)", "하나"], ["둘", "(two)"]]), ["하나", "둘"], "the bracketed row is the translation");
+eq(texts(["하나", "둘", ["셋", "(셋!)"], "넷", "다섯"]), ["하나", "둘", "셋 (셋!)", "넷", "다섯"], "two voices at one time");
+
+// Staff rows above the song, with the title and a translation of them; a colon in the lyric stays.
+eq(texts([["作词 : A", "作曲 : A", "노래 - A", "Lời: A"], "编曲：B", "하나", "8:00 약속"]), ["하나", "8:00 약속"], "credits");
+eq(texts(["♪", "하나", "♪ 둘 ♪"]), ["", "하나", "♪ 둘 ♪"], "a lone note is a gap");
 
 // A file with only tags has no timed lines.
 eq(parseLrc("[ti:x]\n[ar:y]"), [], "metadata only");
