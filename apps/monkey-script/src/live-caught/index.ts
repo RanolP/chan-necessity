@@ -107,6 +107,8 @@ interface Session {
     tap: Tap | null;
     /** Capture second the realtime tap has reached (live). */
     captured: number;
+    /** `performance.now()` when it got there. */
+    capturedAt: number;
     duration: number;
     /** Where the viewer was as the VOD opened. */
     focusS: number;
@@ -145,13 +147,13 @@ function routeOf(): Route | null {
             ui.label(segmentLabel(seg, s.captured));
             // The lyrics overlay (src/lyrics/) follows this; `pos` is where in
             // the reference recording the capture second `at` is.
-            dispatchNowPlaying({ route: "live", song: songOf(seg), pos: posOf(seg, s.captured), at: s.captured });
+            dispatchNowPlaying({ route: "live", song: songOf(seg), pos: posOf(seg, s.captured), at: s.captured, atMono: s.capturedAt });
         }
         if (s.route.kind === "vod") {
             const t = video()?.currentTime ?? 0;
             const seg = previewAt(s, t) ?? s.segments.find((seg) => seg.start_s <= t && t < seg.end_s);
             ui.label(segmentLabel(seg, t));
-            dispatchNowPlaying({ route: "vod", song: songOf(seg), pos: posOf(seg, t), at: t });
+            dispatchNowPlaying({ route: "vod", song: songOf(seg), pos: posOf(seg, t), at: t, atMono: performance.now() });
             const d = s.duration || video()?.duration || 0;
             ui.marks(s.segments, Number.isFinite(d) ? d : 0, seekTo);
         }
@@ -556,6 +558,7 @@ function routeOf(): Route | null {
         const tap = createTap(
             (t0, pcm) => {
                 s.captured = t0 + pcm.length / 16000;
+                s.capturedAt = performance.now();
                 if (s.ready) post(s, { type: "pcm", t0, pcm }, [pcm.buffer]);
             },
             () => {
@@ -571,6 +574,7 @@ function routeOf(): Route | null {
             s.segments = [];
             s.processed = 0;
             s.captured = baseNow();
+            s.capturedAt = performance.now();
             lane.epoch++;
             lane.cur = newRec(0, Infinity, lane.epoch);
             lane.chunks = [lane.cur];
@@ -611,7 +615,7 @@ function routeOf(): Route | null {
         s.tap?.stop();
         for (const d of s.detach) d();
         ui.clear();
-        dispatchNowPlaying({ route: s.route.kind, song: null, pos: 0, at: 0 });
+        dispatchNowPlaying({ route: s.route.kind, song: null, pos: 0, at: 0, atMono: performance.now() });
         logger.info("stopped {key}", { key: s.key });
     }
 
@@ -621,7 +625,7 @@ function routeOf(): Route | null {
         if (current?.key === key) return;
         stop();
         if (!route || !key) return;
-        const s: Session = { focusS: 0, key, route, abort: new AbortController(), worker: null, lanes: [], ready: false, stale: false, startedAt: performance.now(), segments: [], processed: 0, tap: null, captured: 0, duration: 0, note: null, detach: [], gpu: null, align: null };
+        const s: Session = { focusS: 0, key, route, abort: new AbortController(), worker: null, lanes: [], ready: false, stale: false, startedAt: performance.now(), segments: [], processed: 0, tap: null, captured: 0, capturedAt: 0, duration: 0, note: null, detach: [], gpu: null, align: null };
         current = s;
         ui.start();
         // The position in the song moves on its own between timelines.

@@ -33,6 +33,8 @@ export interface NowPlaying {
     pos: number;
     /** The media/capture second `pos` was measured at. */
     at: number;
+    /** `performance.now()` when `at` was the current second; live audio arrives in blocks, so this is before the dispatch. */
+    atMono: number;
 }
 
 /** The song a segment is, or null for talk, silence and an unknown song. */

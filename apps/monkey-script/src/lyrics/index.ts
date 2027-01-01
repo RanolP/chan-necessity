@@ -5,10 +5,12 @@
 //
 // Song detection dispatches NOW_PLAYING_EVENT every second; this module
 // anchors on it and moves the position itself in between, so the fill runs
-// at frame rate while the chip still updates once a second.
+// at frame rate while the chip still updates once a second. clock.ts keeps
+// the fill from running backwards when a report corrects the position.
 import { cbAudio } from "../shared/audio.ts";
 import { getLogger } from "../shared/logtape.ts";
 import { NOW_PLAYING_EVENT, type NowPlaying, type NowPlayingSong } from "../live-caught/now-playing.ts";
+import { createSongClock, LIVE_HOLD_S } from "./clock.ts";
 import { createOverlay } from "./overlay.ts";
 import { isEnabled, SETTING_EVENT } from "./setting.ts";
 import { lookupLyrics } from "./source.ts";
@@ -25,7 +27,7 @@ import { lookupLyrics } from "./source.ts";
 
     interface Anchor {
         song: NowPlayingSong;
-        /** Position in the song at the moment of the dispatch. */
+        /** Position in the song at `atMono`. */
         pos: number;
         atMono: number;
         route: NowPlaying["route"];
@@ -33,6 +35,10 @@ import { lookupLyrics } from "./source.ts";
 
     let anchor: Anchor | null = null;
     let heardAt = 0;
+    const clock = createSongClock();
+    /** Seconds played while live, the clock its position runs on. */
+    let played = 0;
+    let frameAt = performance.now();
     let lyricsKey: string | null = null;
     let pending: AbortController | null = null;
     let missTimer = 0;
@@ -50,13 +56,14 @@ import { lookupLyrics } from "./source.ts";
             anchor = null;
             return;
         }
-        anchor = { song: n.song, pos: n.pos, atMono: heardAt, route: n.route };
+        anchor = { song: n.song, pos: n.pos, atMono: n.atMono, route: n.route };
         const key = songKey(n.song);
         if (key === lyricsKey) return;
         lyricsKey = key;
         pending?.abort();
         pending = null;
         overlay.setLines(null);
+        clock.reset();
         clearTimeout(missTimer);
         const title = n.song.title?.trim() ?? "";
         const titles = (n.song.titles?.length ? n.song.titles : [title]).map((t) => t.trim()).filter(Boolean);
@@ -82,6 +89,8 @@ import { lookupLyrics } from "./source.ts";
         });
     }
 
+    const playRate = (video: HTMLVideoElement | null) => (video?.paused ? 0 : video?.playbackRate || 1);
+
     /**
      * Where the song is now. A VOD follows the <video>'s own clock, so a seek
      * moves the lyric at once; live counts capture seconds, which no media
@@ -89,9 +98,8 @@ import { lookupLyrics } from "./source.ts";
      */
     function positionAt(a: Anchor, now: number): number {
         const video = cbAudio.playerVideo();
-        if (a.route === "vod" && video) return Math.max(0, a.song.songPos_s + (video.currentTime - a.song.start_s));
-        const rate = video?.paused ? 0 : video?.playbackRate || 1;
-        return Math.max(0, a.pos + ((now - a.atMono) / 1000) * rate);
+        if (a.route === "vod" && video) return Math.max(0, clock.at(video.currentTime, a.song.songPos_s + (video.currentTime - a.song.start_s)));
+        return Math.max(0, clock.at(played, a.pos + ((now - a.atMono) / 1000) * playRate(video), LIVE_HOLD_S));
     }
 
     function frame() {
@@ -101,6 +109,8 @@ import { lookupLyrics } from "./source.ts";
             return;
         }
         const now = performance.now();
+        played += ((now - frameAt) / 1000) * playRate(cbAudio.playerVideo());
+        frameAt = now;
         if (!anchor || now - heardAt > STALE_MS) {
             overlay.hide();
             return;
